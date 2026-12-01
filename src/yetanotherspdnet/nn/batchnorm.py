@@ -1254,7 +1254,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         mean_type: str = "affine_invariant",
         mean_options: dict | None = None,
         momentum: float = 0.01,
-        norm_only: bool = False,
+        # norm_only: bool = False,
         norm_and_bias_mode: str = "whitening",
         # norm_strategy: str = "classical",
         # minibatch_mode: str = "constant",
@@ -1293,9 +1293,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             Momentum for running mean and variance update.
             Default is 0.01
 
-        norm_only : bool, optional
-            Whether to apply some bias or only perform normalization.
-            Default is False
+        # norm_only : bool, optional
+        #     Whether to apply some bias or only perform normalization.
+        #     Default is False
+        #     NOT IMPLEMENTED HERE YET, TO RESTRUCTURE ANYWAY
 
         norm_and_bias_mode : str, optional
             How normalization and bias is applied. Default is "whitening"
@@ -1379,7 +1380,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             mean_type=mean_type,
             mean_options=mean_options,
             momentum=momentum,
-            norm_only=norm_only,
+            norm_only=False,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy="classical",
             # minibatch_mode=minibatch_mode,
@@ -1410,9 +1411,9 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             )
         elif self.tensor_format == "full":
             # select tensor transport function
-            if self.norm_strategy == "whitening":
+            if self.norm_and_bias_mode == "whitening":
                 self.transport_tensor_fun = _transport_fun_identity
-            elif self.norm_strategy == "parallel_transport":
+            elif self.norm_and_bias_mode == "parallel_transport":
                 self.transport_tensor_fun = self._TRANSPORT_TENSOR_FUNS[self.mean_type]
             # select covariance tensor estimator
             if self.tensor_full_mode == "ledoit_wolf":
@@ -1509,9 +1510,9 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         elif self.tensor_format == "full":
             self.tensor_norm_fun = self._tensor_norm_full
             self.tensor_bias_fun = self._tensor_bias_full
-            if self.norm_strategy == "whitening":
+            if self.norm_and_bias_mode == "whitening":
                 self.coordinates_transport_fun = _transport_fun_identity
-            elif self.norm_strategy == "parallel_transport":
+            elif self.norm_and_bias_mode == "parallel_transport":
                 self.coordinates_transport_fun = self._TRANSPORT_COORDINATES_FUNS[
                     self.mean_type
                 ]
@@ -1532,7 +1533,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         Normalize Fisher vectors with full tensor
         """
         CovTensor_inv_sqrtm = InvSqrtmSPD.apply(CovTensor)
-        return CovTensor_inv_sqrtm @ data
+        return data @ CovTensor_inv_sqrtm.T
 
     def _tensor_bias_diagonal(
         self, data: torch.Tensor, Tensorbias: torch.Tensor
@@ -1548,7 +1549,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         Bias Fisher vectors with full tensor
         """
-        return Tensorbias @ data
+        return data @ Tensorbias.T
 
     def _get_norm_parameters(
         self, data: torch.Tensor
@@ -1602,7 +1603,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         new_running_mean = self.geodesic_fun(
             self.running_mean.to(parameters_batch[0].device),
-            parameters_batch,
+            parameters_batch[0],
             self.momentum,
         )
         self.running_covTensor = self.transport_tensor_fun(

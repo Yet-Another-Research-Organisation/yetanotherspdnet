@@ -261,7 +261,7 @@ def sample_variance(data: torch.Tensor, assume_centered: bool = True) -> torch.T
 
     Parameters
     ----------
-    data : torch.Tensor of shape (..., n_samples, n_features)FR7615135005000423745813470
+    data : torch.Tensor of shape (..., n_samples, n_features)
         Batch of data
 
     assume_centered : bool, optional
