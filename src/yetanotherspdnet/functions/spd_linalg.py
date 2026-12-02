@@ -2,6 +2,7 @@
 
 import contextlib
 import contextvars
+import math
 from collections.abc import Callable, Iterator
 from typing import overload
 
@@ -516,6 +517,93 @@ class PolarFactor(Function):
         sums = S.unsqueeze(-1) + S.unsqueeze(-2)
         sums = sums.clamp_min(torch.finfo(S.dtype).tiny)
         return U @ ((rotated - rotated.transpose(-2, -1)) / sums) @ Vh
+
+
+# ---------------------------------------------
+# Orthonormal coordinates of symmetric matrices
+# ---------------------------------------------
+def _coordinates_scale(
+    n_features: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """
+    Scaling of the half-vectorized coefficients: 1 on the diagonal, sqrt(2) off it.
+
+    Parameters
+    ----------
+    n_features : int
+        Number of features
+
+    device : torch.device
+        Device of the output
+
+    dtype : torch.dtype
+        Dtype of the output
+
+    Returns
+    -------
+    scale : torch.Tensor of shape (n_features*(n_features+1)//2,)
+        Scaling vector, ordered as torch.tril_indices
+    """
+    indices = torch.tril_indices(n_features, n_features, device=device)
+    scale = torch.ones(n_features * (n_features + 1) // 2, device=device, dtype=dtype)
+    scale[indices[0] != indices[1]] = math.sqrt(2.0)
+    return scale
+
+
+def sym_matrix_to_coordinates(data: torch.Tensor) -> torch.Tensor:
+    """
+    Euclidean orthonormal coordinates of a batch of symmetric matrices.
+
+    The difference with vech_batch is that off-diagonal elements are scaled by sqrt(2),
+    so that the Euclidean inner product of coordinates equals the Frobenius inner
+    product of matrices: <coords(A), coords(B)> = tr(A B).
+
+    Parameters
+    ----------
+    data : torch.Tensor of shape (..., n_features, n_features)
+        Batch of symmetric matrices
+
+    Returns
+    -------
+    data_coordinates : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+        Euclidean orthonormal coordinates of data
+    """
+    n_features = data.shape[-1]
+    indices = torch.tril_indices(n_features, n_features, device=data.device)
+    scale = _coordinates_scale(n_features, data.device, data.dtype)
+    return symmetrize(data)[..., indices[0], indices[1]] * scale
+
+
+def sym_coordinates_to_matrix(
+    data_coordinates: torch.Tensor, n_features: int
+) -> torch.Tensor:
+    """
+    Symmetric matrices from a batch of Euclidean orthonormal coordinates.
+
+    Inverse of :func:`sym_matrix_to_coordinates`.
+
+    Parameters
+    ----------
+    data_coordinates : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+        Euclidean orthonormal coordinates
+
+    n_features : int
+        Number of features
+
+    Returns
+    -------
+    data : torch.Tensor of shape (..., n_features, n_features)
+        Batch of symmetric matrices
+    """
+    device, dtype = data_coordinates.device, data_coordinates.dtype
+    indices = torch.tril_indices(n_features, n_features, device=device)
+    values = data_coordinates / _coordinates_scale(n_features, device, dtype)
+    data = torch.zeros(
+        *data_coordinates.shape[:-1], n_features, n_features, device=device, dtype=dtype
+    )
+    data[..., indices[0], indices[1]] = values
+    data[..., indices[1], indices[0]] = values
+    return data
 
 
 # -------------------------
@@ -2606,8 +2694,8 @@ def whitening(data: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
     data : torch.Tensor of shape (..., n_features, n_features)
         Batch of SPD matrices
 
-    matrix : torch.Tensor of shape (n_features, n_features)
-        SPD matrix
+    matrix : torch.Tensor of shape (..., n_features, n_features)
+        SPD matrix, or batch of SPD matrices broadcast against data
 
     Returns
     -------

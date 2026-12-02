@@ -132,6 +132,35 @@ def log_euclidean_mean(data: torch.Tensor) -> torch.Tensor:
     return expm_symmetric(log_mean)[0]
 
 
+def log_euclidean_weighted_mean(
+    data: torch.Tensor, weights: torch.Tensor
+) -> torch.Tensor:
+    r"""
+    Weighted log-Euclidean means of a batch of sequences of SPD matrices.
+
+    .. math::
+
+        M_s = \exp\!\Big(\sum_t w_{st} \log(P_t)\Big)
+
+    Unlike :func:`log_euclidean_mean`, the mean is taken along the sequence axis only.
+
+    Parameters
+    ----------
+    data : torch.Tensor of shape (..., n_matrices, n_features, n_features)
+        Batch of sequences of SPD matrices
+
+    weights : torch.Tensor of shape (..., n_means, n_matrices)
+        Non-negative weights, each row summing to 1 (e.g. attention weights)
+
+    Returns
+    -------
+    mean : torch.Tensor of shape (..., n_means, n_features, n_features)
+        Weighted log-Euclidean means
+    """
+    log_data = LogmSPD.apply(data)
+    return ExpmSymmetric.apply(torch.einsum("...st,...tij->...sij", weights, log_data))
+
+
 def LogEuclideanMean(data: torch.Tensor) -> torch.Tensor:
     """
     Log-Euclidean mean.

@@ -1,4 +1,4 @@
-"""Affine-invariant geometry: geodesic, exp / log maps, mean, std, transport."""
+"""Affine-invariant geometry: geodesic, exp / log maps, distance, means, std, transport."""
 
 import math
 
@@ -23,9 +23,13 @@ from yetanotherspdnet.functions.scalar_functions import (
 
 from ..spd_linalg import (
     CongruenceRectangular,
+    ExpmSymmetric,
     InvSqrtmSPD,
+    LogmSPD,
     SqrtmAndInvSqrtmSPD,
+    SqrtmSPD,
     congruence_rectangular,
+    congruence_SPD,
     eigh_clamp,
     eigh_operation,
     eigh_operation_grad,
@@ -36,11 +40,14 @@ from ..spd_linalg import (
     logm_SPD,
     solve_sylvester_SPD,
     sqrtm_and_inv_sqrtm_SPD,
+    sym_coordinates_to_matrix,
+    sym_matrix_to_coordinates,
     symmetric_eigh,
     symmetric_eigvalsh,
     symmetrize,
 )
 from .euclidean import arithmetic_mean
+from .log_euclidean import log_euclidean_weighted_mean
 
 
 # --------------------------
@@ -774,6 +781,199 @@ def AffineInvariantParallelTransport(
         current_reference, new_reference
     )
     return CongruenceRectangular.apply(data, transformation_matrix)
+
+
+# -----------------------------------
+# Riemannian logarithm in coordinates
+# -----------------------------------
+def affine_invariant_log_coordinates(
+    data: torch.Tensor, reference_point: torch.Tensor
+) -> torch.Tensor:
+    r"""
+    Affine-invariant Riemannian logarithm in orthonormal coordinates.
+
+    .. math::
+
+        \varphi\big(\log(G^{-1/2} P G^{-1/2})\big)
+
+    with :math:`\varphi` the orthonormal coordinates of symmetric matrices
+    (:func:`sym_matrix_to_coordinates`). The Euclidean inner product of two
+    coordinate vectors equals the affine-invariant inner product
+    :math:`\operatorname{tr}(G^{-1} A G^{-1} B)` of the tangent vectors at :math:`G`.
+
+    Parameters
+    ----------
+    data : torch.Tensor of shape (..., n_features, n_features)
+        Batch of SPD matrices
+
+    reference_point : torch.Tensor of shape (..., n_features, n_features)
+        SPD matrix (or batch of SPD matrices, broadcast against data)
+
+    Returns
+    -------
+    data_log_coordinates : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+        Batch of coordinates in the tangent space of reference_point
+    """
+    # stable spectral Functions: finite gradients for repeated eigenvalues (e.g. identity)
+    whitened = congruence_SPD(data, InvSqrtmSPD.apply(reference_point))
+    return sym_matrix_to_coordinates(LogmSPD.apply(whitened))
+
+
+# ---------------------------------------
+# Riemannian exponential from coordinates
+# ---------------------------------------
+def affine_invariant_exp_coordinates(
+    data_coordinates: torch.Tensor, reference_point: torch.Tensor
+) -> torch.Tensor:
+    r"""
+    Affine-invariant Riemannian exponential from orthonormal coordinates.
+
+    Inverse of :func:`affine_invariant_log_coordinates`.
+
+    .. math::
+
+        G^{1/2} \exp\big(\varphi^{-1}(v)\big) G^{1/2}
+
+    Parameters
+    ----------
+    data_coordinates : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+        Batch of coordinates in the tangent space of reference_point
+
+    reference_point : torch.Tensor of shape (..., n_features, n_features)
+        SPD matrix (or batch of SPD matrices, broadcast against data_coordinates)
+
+    Returns
+    -------
+    data : torch.Tensor of shape (..., n_features, n_features)
+        Batch of SPD matrices
+    """
+    data = sym_coordinates_to_matrix(data_coordinates, reference_point.shape[-1])
+    return congruence_SPD(ExpmSymmetric.apply(data), SqrtmSPD.apply(reference_point))
+
+
+# --------------------------
+# Affine-invariant distance
+# --------------------------
+def affine_invariant_distance_squared(
+    point1: torch.Tensor, point2: torch.Tensor
+) -> torch.Tensor:
+    r"""
+    Squared affine-invariant distance between SPD matrices.
+
+    .. math::
+
+        d_{AI}(P_1, P_2)^2 = \big\lVert \log(P_1^{-1/2} P_2 P_1^{-1/2}) \big\rVert_F^2
+        = \sum_k \log^2 \lambda_k
+
+    with :math:`\lambda_k` the eigenvalues of :math:`P_1^{-1/2} P_2 P_1^{-1/2}`.
+    Leading dimensions are broadcast, so pairwise distances between two sequences
+    are obtained with ``point1[..., :, None, :, :]`` and ``point2[..., None, :, :, :]``.
+
+    Parameters
+    ----------
+    point1 : torch.Tensor of shape (..., n_features, n_features)
+        SPD matrices
+
+    point2 : torch.Tensor of shape (..., n_features, n_features)
+        SPD matrices
+
+    Returns
+    -------
+    distance_squared : torch.Tensor of shape (...)
+        Squared distances
+    """
+    whitened = congruence_SPD(point2, InvSqrtmSPD.apply(point1))
+    eigvals = symmetric_eigvalsh(symmetrize(whitened))
+    return torch.sum(torch.log(eigvals) ** 2, dim=-1)
+
+
+def affine_invariant_distance(
+    point1: torch.Tensor, point2: torch.Tensor
+) -> torch.Tensor:
+    r"""
+    Affine-invariant distance between SPD matrices.
+
+    :math:`d_{AI}(P_1, P_2) = \lVert \log(P_1^{-1/2} P_2 P_1^{-1/2}) \rVert_F`.
+    See :func:`affine_invariant_distance_squared` for broadcasting.
+    Not differentiable where the two points coincide (as any norm at 0).
+
+    Parameters
+    ----------
+    point1 : torch.Tensor of shape (..., n_features, n_features)
+        SPD matrices
+
+    point2 : torch.Tensor of shape (..., n_features, n_features)
+        SPD matrices
+
+    Returns
+    -------
+    distance : torch.Tensor of shape (...)
+        Distances
+    """
+    return torch.sqrt(affine_invariant_distance_squared(point1, point2))
+
+
+# ---------------------------------
+# Affine-invariant weighted mean
+# ---------------------------------
+def affine_invariant_weighted_mean(
+    data: torch.Tensor, weights: torch.Tensor, n_iterations: int = 5
+) -> torch.Tensor:
+    r"""
+    Weighted affine-invariant (Karcher) means of sequences of SPD matrices.
+
+    For each output index :math:`s`, minimizes
+    :math:`\sum_t w_{st}\, d_{AI}(M_s, P_t)^2` with a Karcher flow started at the
+    weighted log-Euclidean mean :math:`\exp(\sum_t w_{st} \log P_t)`:
+
+    .. math::
+
+        M_s \leftarrow M_s^{1/2} \exp\!\Big(\theta_s \sum_t w_{st}
+            \log\big(M_s^{-1/2} P_t M_s^{-1/2}\big)\Big) M_s^{1/2}
+
+    with the adaptive step of Bini & Iannazzo (2013),
+    :math:`\theta_s = 2 / \sum_t w_{st} \frac{c_{st}+1}{c_{st}-1} \log c_{st}`,
+    where :math:`c_{st}` is the condition number of :math:`M_s^{-1/2} P_t M_s^{-1/2}`.
+    It tends to 1 (full step) for concentrated data and keeps the flow convergent
+    for spread or ill-conditioned data, where a fixed step oscillates.
+
+    Differentiable (autograd) with respect to both data and weights. Unlike
+    :func:`affine_invariant_mean`, the mean is taken along the sequence axis only.
+
+    Parameters
+    ----------
+    data : torch.Tensor of shape (..., n_matrices, n_features, n_features)
+        Batch of sequences of SPD matrices
+
+    weights : torch.Tensor of shape (..., n_means, n_matrices)
+        Non-negative weights, each row summing to 1 (e.g. attention weights)
+
+    n_iterations : int
+        Number of Karcher-flow iterations after the log-Euclidean initialization,
+        by default 5
+
+    Returns
+    -------
+    mean : torch.Tensor of shape (..., n_means, n_features, n_features)
+        Weighted affine-invariant means
+    """
+    mean = log_euclidean_weighted_mean(data, weights)
+    data = data.unsqueeze(-4)  # (..., 1, n_matrices, n, n)
+    for _ in range(n_iterations):
+        mean_sqrtm, mean_inv_sqrtm = SqrtmAndInvSqrtmSPD.apply(mean)
+        whitened = congruence_SPD(data, mean_inv_sqrtm.unsqueeze(-3))
+        logm_whitened = LogmSPD.apply(whitened)
+        # adaptive step; eigvalsh has a stable gradient (no eigenvalue gaps),
+        # and x / tanh(x/2) -> 2 when the condition number -> 1
+        eigvals_whitened = symmetric_eigvalsh(whitened)
+        log_cond = torch.log(eigvals_whitened[..., -1] / eigvals_whitened[..., 0])
+        log_cond = log_cond.clamp(min=1e-8)
+        step = 2 / torch.sum(weights * log_cond / torch.tanh(log_cond / 2), dim=-1)
+        tangent = torch.einsum("...st,...stij->...sij", weights, logm_whitened)
+        mean = congruence_SPD(
+            ExpmSymmetric.apply(step[..., None, None] * tangent), mean_sqrtm
+        )
+    return mean
 
 
 # --------------------------------
