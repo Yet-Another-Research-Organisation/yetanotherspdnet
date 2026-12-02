@@ -11,6 +11,9 @@ import torch
 from torch import nn
 from torch.nn.utils.parametrize import register_parametrization
 
+from yetanotherspdnet.functions.spd_geometries.kullback_leibler_symmetrized import (
+    KuboAndoGeometricArithmeticHarmonicMean,
+)
 from yetanotherspdnet.functions.spd_geometries.registry import (
     BURES_WASSERSTEIN_STEPS,
     get_geometry,
@@ -171,6 +174,12 @@ class BatchNormSPDBase(ABC, nn.Module):
             For adaptive_geometric_arithmetic_harmonic, {'t_init': t} sets the
             initial value of the learnable t in [0, 1] (0: harmonic,
             1: arithmetic). Default t_init is 0.5 (the GAH mean).
+            {'frechet': True} replaces the point at t on the affine-invariant
+            geodesic from the harmonic to the arithmetic mean by the exact
+            Frechet mean of the parametric divergence t KL(X, M) +
+            (1 - t) KL(M, X) (Kubo-Ando mean, see
+            :class:`~yetanotherspdnet.functions.spd_geometries.kullback_leibler_symmetrized.KuboAndoMean`);
+            both coincide at t = 0, 0.5 and 1. Default is False.
             For bures_wasserstein, one can set {'n_iterations': 1}.
             Default is None
 
@@ -321,7 +330,15 @@ class BatchNormSPDBase(ABC, nn.Module):
                 torch.tensor(t_init, dtype=self.dtype, device=self.device)
             )
             register_parametrization(self, "t_gah", ScalarSigmoidParametrization())
-            self.mean_fun = lambda data: mean(data, self.t_gah)
+            if (self.mean_options or {}).get("frechet", False):
+                # exact Frechet mean of the parametric divergence D_t (Kubo-Ando
+                # mean of the arithmetic and harmonic means), instead of the
+                # affine-invariant geodesic point between them
+                self.mean_fun = lambda data: KuboAndoGeometricArithmeticHarmonicMean(
+                    data, self.t_gah
+                )
+            else:
+                self.mean_fun = lambda data: mean(data, self.t_gah)
         else:
             mean_kwargs = self.geometry.mean_kwargs(self.mean_options)
             self.mean_fun = partial(mean, **mean_kwargs) if mean_kwargs else mean
@@ -640,6 +657,12 @@ class BatchNormSPDMean(BatchNormSPDBase):
             For adaptive_geometric_arithmetic_harmonic, {'t_init': t} sets the
             initial value of the learnable t in [0, 1] (0: harmonic,
             1: arithmetic). Default t_init is 0.5 (the GAH mean).
+            {'frechet': True} replaces the point at t on the affine-invariant
+            geodesic from the harmonic to the arithmetic mean by the exact
+            Frechet mean of the parametric divergence t KL(X, M) +
+            (1 - t) KL(M, X) (Kubo-Ando mean, see
+            :class:`~yetanotherspdnet.functions.spd_geometries.kullback_leibler_symmetrized.KuboAndoMean`);
+            both coincide at t = 0, 0.5 and 1. Default is False.
             For bures_wasserstein, one can set {'n_iterations': 1}.
             Default is None
 
@@ -1026,6 +1049,12 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
             For adaptive_geometric_arithmetic_harmonic, {'t_init': t} sets the
             initial value of the learnable t in [0, 1] (0: harmonic,
             1: arithmetic). Default t_init is 0.5 (the GAH mean).
+            {'frechet': True} replaces the point at t on the affine-invariant
+            geodesic from the harmonic to the arithmetic mean by the exact
+            Frechet mean of the parametric divergence t KL(X, M) +
+            (1 - t) KL(M, X) (Kubo-Ando mean, see
+            :class:`~yetanotherspdnet.functions.spd_geometries.kullback_leibler_symmetrized.KuboAndoMean`);
+            both coincide at t = 0, 0.5 and 1. Default is False.
             For bures_wasserstein, one can set {'n_iterations': 1}.
             Default is None
 
