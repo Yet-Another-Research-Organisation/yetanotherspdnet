@@ -557,8 +557,8 @@ def armagnac_weighted_mean(
     Point :math:`H_s \#_t A_s` at :math:`t` on the affine-invariant geodesic from
     the weighted harmonic mean (:math:`t = 0`) to the weighted arithmetic mean
     (:math:`t = 1`); :math:`t = 1/2` gives
-    :func:`geometric_arithmetic_harmonic_weighted_mean`. Differentiable with
-    respect to data, weights and :math:`t`.
+    :func:`geometric_arithmetic_harmonic_weighted_mean` (Gallet et al.,
+    EUSIPCO 2026). Differentiable with respect to data, weights and :math:`t`.
 
     It minimizes :math:`\sum_t w_{st} D_t(P_t, M)` (:func:`parametric_kl_pairwise`)
     only at :math:`t \in \{0, 1/2, 1\}`; for other :math:`t` the minimizer is the
