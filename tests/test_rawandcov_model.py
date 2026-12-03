@@ -1,0 +1,276 @@
+import pytest
+import torch
+from torch.testing import assert_close
+
+from yetanotherspdnet.nn.rawandcov_base import (
+    BiMapTwoStream,
+    LogEigTwoStream,
+    LogEigWhitenedTwoStream,
+    MixingTwoStream,
+    ReEigTwoStream,
+    VecTwoStream,
+)
+from yetanotherspdnet.rawandcov_model import rawandcov_SPDnet
+
+
+@pytest.fixture(scope="module")
+def device():
+    return torch.device("cpu")
+
+
+@pytest.fixture(scope="module")
+def dtype():
+    return torch.float64
+
+
+@pytest.fixture(scope="function")
+def generator():
+    gen = torch.Generator()
+    gen.manual_seed(777)
+    return gen
+
+
+def random_raw(batch_size, n_features, n_samples, dtype, generator):
+    return torch.randn(
+        (batch_size, n_features, n_samples), dtype=dtype, generator=generator
+    )
+
+
+def make_model(device, dtype, generator, **kwargs):
+    options = {
+        "input_dim": 8,
+        "hidden_layers_size": [6, 4],
+        "output_dim": 3,
+        "n_samples": 20,
+        "device": device,
+        "dtype": dtype,
+        "generator": generator,
+    }
+    options.update(kwargs)
+    return rawandcov_SPDnet(**options)
+
+
+class TestRawAndCovSPDnet:
+    """Test suite for the rawandcov_SPDnet model"""
+
+    @pytest.mark.parametrize(
+        "input_dim, hidden_layers, output_dim, n_samples",
+        [(10, [5], 3, 15), (20, [15, 10], 5, 30), (12, [10, 8, 6], 4, 25)],
+    )
+    @pytest.mark.parametrize("logeig_type", ["raw", "whitened"])
+    def test_forward_shape(
+        self,
+        input_dim,
+        hidden_layers,
+        output_dim,
+        n_samples,
+        logeig_type,
+        device,
+        dtype,
+        generator,
+    ):
+        """Output has shape (batch_size, output_dim)"""
+        model = make_model(
+            device,
+            dtype,
+            generator,
+            input_dim=input_dim,
+            hidden_layers_size=hidden_layers,
+            output_dim=output_dim,
+            n_samples=n_samples,
+            logeig_type=logeig_type,
+        )
+        X = random_raw(7, input_dim, n_samples, dtype, generator)
+        out = model(X)
+        assert out.shape == (7, output_dim)
+        assert torch.isfinite(out).all()
+        n_last = hidden_layers[-1]
+        assert model.linear.in_features == n_last * (n_last + 1) // 2 + (
+            n_last * n_samples
+        )
+
+    @pytest.mark.parametrize(
+        "mixing, logeig_type, expected",
+        [
+            ("none", "raw", [BiMapTwoStream, ReEigTwoStream] * 2 + [LogEigTwoStream]),
+            (
+                "hidden",
+                "raw",
+                [BiMapTwoStream, ReEigTwoStream, MixingTwoStream]
+                + [BiMapTwoStream, ReEigTwoStream, LogEigTwoStream],
+            ),
+            (
+                "before_logeig",
+                "raw",
+                [BiMapTwoStream, ReEigTwoStream]
+                + [BiMapTwoStream, ReEigTwoStream, MixingTwoStream, LogEigTwoStream],
+            ),
+            (
+                "all",
+                "whitened",
+                [BiMapTwoStream, ReEigTwoStream, MixingTwoStream] * 2
+                + [LogEigWhitenedTwoStream],
+            ),
+        ],
+    )
+    def test_layer_order(
+        self,
+        mixing,
+        logeig_type,
+        expected,
+        device,
+        dtype,
+        generator,
+    ):
+        """Layers are stacked in the expected order"""
+        model = make_model(
+            device,
+            dtype,
+            generator,
+            mixing=mixing,
+            logeig_type=logeig_type,
+        )
+        # the orthogonal parametrization subclasses BiMapTwoStream: use isinstance
+        assert len(model.rawandcov_spdnet_layers) == len(expected)
+        for layer, layer_type in zip(
+            model.rawandcov_spdnet_layers, expected, strict=True
+        ):
+            assert isinstance(layer, layer_type)
+        assert isinstance(model.vectorization, VecTwoStream)
+
+    @pytest.mark.parametrize(
+        "mixing, n_mixing",
+        [("none", 0), ("hidden", 0), ("before_logeig", 1), ("all", 1)],
+    )
+    def test_mixing_single_block(self, mixing, n_mixing, device, dtype, generator):
+        """With a single block, "hidden" adds no Mixing layer"""
+        model = make_model(
+            device, dtype, generator, hidden_layers_size=[4], mixing=mixing
+        )
+        count = sum(
+            isinstance(m, MixingTwoStream) for m in model.rawandcov_spdnet_layers
+        )
+        assert count == n_mixing
+
+    def test_data_cov_default_is_sample_covariance(self, device, dtype, generator):
+        """forward(X) is forward(X, (1/n) X X^T)"""
+        model = make_model(device, dtype, generator)
+        X = random_raw(5, 8, 20, dtype, generator)
+        assert_close(model(X), model(X, X @ X.transpose(-1, -2) / 20))
+
+    def test_data_cov_is_used(self, device, dtype, generator):
+        """A given data_cov changes the output"""
+        model = make_model(device, dtype, generator)
+        X = random_raw(5, 8, 20, dtype, generator)
+        sigma = torch.eye(8, dtype=dtype).expand(5, 8, 8)
+        assert not torch.allclose(model(X), model(X, sigma))
+
+    @pytest.mark.parametrize(
+        "reeig_mode", ["projection", "whitening_Q", "whitening_Sigma"]
+    )
+    @pytest.mark.parametrize("logeig_type", ["raw", "whitened"])
+    @pytest.mark.parametrize("mixing", ["none", "hidden", "all"])
+    def test_backward_pass(
+        self, reeig_mode, logeig_type, mixing, device, dtype, generator
+    ):
+        """All parameters and both inputs receive finite gradients"""
+        model = make_model(
+            device,
+            dtype,
+            generator,
+            reeig_mode=reeig_mode,
+            logeig_type=logeig_type,
+            mixing=mixing,
+        )
+        X = random_raw(6, 8, 20, dtype, generator).requires_grad_(True)
+        sigma = (X @ X.transpose(-1, -2) / 20).detach().requires_grad_(True)
+        target = torch.randint(0, 3, (6,), generator=generator)
+        loss = torch.nn.functional.cross_entropy(model(X, sigma), target)
+        loss.backward()
+        for name, param in model.named_parameters():
+            assert param.grad is not None, name
+            assert torch.isfinite(param.grad).all(), name
+            assert param.grad.abs().sum() > 0, name
+        assert torch.isfinite(X.grad).all() and X.grad.abs().sum() > 0
+        assert torch.isfinite(sigma.grad).all() and sigma.grad.abs().sum() > 0
+
+    def test_training_step_decreases_loss(self, device, dtype, generator):
+        """A few Adam steps decrease the loss on a fixed batch"""
+        model = make_model(device, dtype, generator)
+        X = random_raw(16, 8, 20, dtype, generator)
+        target = torch.randint(0, 3, (16,), generator=generator)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-2)
+        model.register_optimizer_hook(optimizer)
+        losses = []
+        for _ in range(30):
+            optimizer.zero_grad()
+            loss = torch.nn.functional.cross_entropy(model(X), target)
+            loss.backward()
+            optimizer.step()
+            losses.append(loss.item())
+        assert losses[-1] < losses[0]
+
+    def test_bimap_weights_on_stiefel(self, device, dtype, generator):
+        """BiMap weights satisfy W^T W = I"""
+        model = make_model(device, dtype, generator)
+        for layer in model.rawandcov_spdnet_layers:
+            if isinstance(layer, BiMapTwoStream):
+                W = layer.weight
+                assert_close(W.T @ W, torch.eye(W.shape[1], dtype=dtype))
+
+    def test_softmax(self, device, dtype, generator):
+        """With softmax, outputs sum to one"""
+        model = make_model(device, dtype, generator, softmax=True)
+        out = model(random_raw(4, 8, 20, dtype, generator))
+        assert_close(out.sum(-1), torch.ones(4, dtype=dtype))
+
+    def test_get_last_tensor(self, device, dtype, generator):
+        """get_last_tensor returns (log Sigma, X) of the last layer sizes"""
+        model = make_model(device, dtype, generator)
+        log_sigma, raw = model.get_last_tensor(random_raw(3, 8, 20, dtype, generator))
+        assert log_sigma.shape == (3, 4, 4)
+        assert raw.shape == (3, 4, 20)
+        assert_close(log_sigma, log_sigma.transpose(-1, -2))
+
+    def test_reproducibility_with_generator(self, device, dtype):
+        """Same generator gives the same BiMap weights"""
+        models = [
+            make_model(device, dtype, torch.Generator().manual_seed(0))
+            for _ in range(2)
+        ]
+        for layer1, layer2 in zip(
+            models[0].rawandcov_spdnet_layers,
+            models[1].rawandcov_spdnet_layers,
+            strict=True,
+        ):
+            if isinstance(layer1, BiMapTwoStream):
+                assert_close(layer1.weight, layer2.weight)
+
+    def test_repr_hash_and_layers_str(self, device, dtype, generator):
+        """String representations and hash"""
+        model = make_model(device, dtype, generator)
+        assert str(model) == repr(model)
+        assert "rawandcov_SPDnet(" in repr(model)
+        layers = model.layers_str()
+        assert "rawandcov_SPDnet Layers:" in layers
+        assert "\r" not in layers
+        assert "VecTwoStream()" in layers
+        assert len(model.get_model_hash()) == 8
+        other = make_model(device, dtype, generator, mixing="all")
+        assert model.get_model_hash() != other.get_model_hash()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"logeig_type": "blabla"},
+            {"reeig_mode": "blabla"},
+            {"mixing_alpha": 0.0},
+            {"mixing": True},
+            {"mixing": "blabla"},
+            {"hidden_layers_size": []},
+        ],
+    )
+    def test_invalid_options(self, kwargs, device, dtype, generator):
+        """Invalid options raise an AssertionError"""
+        with pytest.raises(AssertionError):
+            make_model(device, dtype, generator, **kwargs)

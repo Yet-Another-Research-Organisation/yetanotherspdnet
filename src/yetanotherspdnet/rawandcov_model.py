@@ -1,0 +1,355 @@
+import zlib
+
+import torch
+from torch import nn
+
+from yetanotherspdnet.nn.rawandcov_base import (
+    BiMapTwoStream,
+    LogEigTwoStream,
+    LogEigWhitenedTwoStream,
+    MixingTwoStream,
+    ReEigTwoStream,
+    VecTwoStream,
+)
+
+
+class rawandcov_SPDnet(nn.Module):
+    _MIXING_MODES = ("none", "hidden", "before_logeig", "all")
+
+    def __init__(
+        self,
+        input_dim: int,
+        hidden_layers_size: list[int],
+        output_dim: int,
+        n_samples: int,
+        softmax: bool = False,
+        reeig_eps: float = 1e-3,
+        reeig_mode: str = "whitening_Q",
+        mixing: str = "none",
+        mixing_alpha: float = 0.5,
+        logeig_type: str = "raw",
+        device: torch.device = torch.device("cpu"),
+        dtype: torch.dtype = torch.float64,
+        generator: torch.Generator | None = None,
+    ) -> None:
+        r"""
+        Two-stream SPDnet model (covariance + raw data) with hidden layers
+
+        Each hidden block is BiMapTwoStream -> ReEigTwoStream, optionally
+        followed by MixingTwoStream. The network ends with a two-stream LogEig
+        layer, VecTwoStream and a linear layer:
+
+        .. math::
+            (\Sigma, X) \to [\text{BiMap} \to \text{ReEig} \to (\text{Mixing})]
+            \times L \to \text{LogEig} \to \text{Vec} \to \text{Linear}
+
+        Parameters
+        ----------
+        input_dim : int
+            Input dimension of the network (number of features of X)
+
+        hidden_layers_size : List[int]
+            List of hidden layer sizes
+
+        output_dim : int
+            Output dimension of the network
+
+        n_samples : int
+            Number of samples (columns) of the raw data X.
+            Needed for the input size of the linear layer, since vec(X) is
+            fed to the classifier.
+
+        softmax : bool, optional
+            Whether to apply softmax to output. Default is False
+
+        reeig_eps : float, optional
+            Regularization value for ReEig. Default is 1e-3
+
+        reeig_mode : str, optional
+            Transformation of the raw data in ReEigTwoStream.
+            Default is "whitening_Q".
+            Choices are: "projection", "whitening_Q", "whitening_Sigma"
+
+        mixing : str, optional
+            Where to add MixingTwoStream layers.
+            Default is "none".
+            Choices are:
+            "none" (no Mixing layer),
+            "hidden" (between the hidden blocks, i.e., after each ReEig
+            except the last one),
+            "before_logeig" (only after the last ReEig, just before LogEig),
+            "all" (after each ReEig)
+
+        mixing_alpha : float, optional
+            Fixed mixing weight of MixingTwoStream, in (0, 1].
+            Same value for all Mixing layers. Default is 0.5
+
+        logeig_type : str, optional
+            Two-stream LogEig layer to use.
+            Default is "raw".
+            Choices are: "raw" (LogEigTwoStream, (log Sigma, X)) and
+            "whitened" (LogEigWhitenedTwoStream, (log Sigma, Sigma^{-1/2} X))
+
+        device : torch.device, optional
+            Device to run model on. Default is torch.device('cpu')
+
+        dtype : torch.dtype, optional
+            Data type of the layer. Default is torch.float64
+
+        generator : torch.Generator, optional
+            Generator to ensure reproducibility. Default is None
+        """
+        super().__init__()
+        assert len(hidden_layers_size) > 0, "hidden_layers_size must not be empty"
+
+        assert logeig_type in [
+            "raw",
+            "whitened",
+        ], f"logeig_type must be 'raw' or 'whitened', got {logeig_type}"
+
+        assert (
+            reeig_mode in ReEigTwoStream._MODES
+        ), f"reeig_mode must be one of {ReEigTwoStream._MODES}, got {reeig_mode}"
+
+        assert (
+            mixing in self._MIXING_MODES
+        ), f"mixing must be one of {self._MIXING_MODES}, got {mixing}"
+
+        assert 0 < mixing_alpha <= 1, "mixing_alpha must be in (0, 1]"
+
+        self.input_dim = input_dim
+        self.hidden_layers_size = hidden_layers_size
+        self.output_dim = output_dim
+        self.n_samples = n_samples
+        self.softmax = softmax
+
+        self.reeig_eps = reeig_eps
+        self.reeig_mode = reeig_mode
+
+        self.mixing = mixing
+        self.mixing_alpha = mixing_alpha
+
+        self.logeig_type = logeig_type
+
+        self.device = device
+        self.dtype = dtype
+        self.generator = generator
+
+        # Create layers
+        layers_size = [self.input_dim] + list(self.hidden_layers_size)
+        n_blocks = len(self.hidden_layers_size)
+        rawandcov_spdnet_layers: list[nn.Module] = []
+        for i in range(n_blocks):
+            rawandcov_spdnet_layers.append(
+                BiMapTwoStream(
+                    n_in=layers_size[i],
+                    n_out=layers_size[i + 1],
+                    device=self.device,
+                    dtype=self.dtype,
+                    generator=self.generator,
+                )
+            )
+            rawandcov_spdnet_layers.append(
+                ReEigTwoStream(
+                    eps=self.reeig_eps,
+                    mode=self.reeig_mode,
+                    dim=layers_size[i + 1],
+                )
+            )
+            is_last = i == n_blocks - 1
+            add_mixing = self.mixing == "all" or (
+                self.mixing == ("before_logeig" if is_last else "hidden")
+            )
+            if add_mixing:
+                rawandcov_spdnet_layers.append(
+                    MixingTwoStream(
+                        alpha=self.mixing_alpha,
+                        dim=layers_size[i + 1],
+                    )
+                )
+
+        if self.logeig_type == "raw":
+            rawandcov_spdnet_layers.append(
+                LogEigTwoStream(dim=self.hidden_layers_size[-1])
+            )
+        else:
+            rawandcov_spdnet_layers.append(
+                LogEigWhitenedTwoStream(dim=self.hidden_layers_size[-1])
+            )
+
+        self.rawandcov_spdnet_layers = nn.ModuleList(rawandcov_spdnet_layers)
+
+        # Create final layer(s)
+        n_last = self.hidden_layers_size[-1]
+        self.vectorization = VecTwoStream()
+        self.linear = nn.Linear(
+            n_last * (n_last + 1) // 2 + n_last * self.n_samples,
+            self.output_dim,
+            dtype=self.dtype,
+            device=self.device,
+        )
+
+        if self.softmax:
+            self.softmax_layer = nn.Softmax(dim=-1)
+
+    @staticmethod
+    def sample_covariance(data_raw: torch.Tensor) -> torch.Tensor:
+        r"""Sample covariance :math:`\frac{1}{n} X X^\top` of the raw data
+
+        Parameters
+        ----------
+        data_raw : torch.Tensor of shape (..., n_features, n_samples)
+            Batch of raw data
+
+        Returns
+        -------
+        torch.Tensor of shape (..., n_features, n_features)
+            Batch of sample covariance matrices
+        """
+        return data_raw @ data_raw.transpose(-1, -2) / data_raw.shape[-1]
+
+    def get_last_tensor(
+        self, data_raw: torch.Tensor, data_cov: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns the two tensors at the output of the two-stream layers
+        (after LogEig), rather than the output of the final layer
+
+        Parameters
+        ----------
+        data_raw : torch.Tensor of shape (..., input_dim, n_samples)
+            Batch of raw data
+
+        data_cov : torch.Tensor of shape (..., input_dim, input_dim), optional
+            Batch of SPD matrices associated with the raw data.
+            If None, the sample covariance (1/n) X X^T is used. Default is None
+
+        Returns
+        -------
+        data_log : torch.Tensor of shape (..., n_last, n_last)
+            Batch of matrix logarithms
+
+        data_raw_transformed : torch.Tensor of shape (..., n_last, n_samples)
+            Batch of transformed raw data
+        """
+        if data_cov is None:
+            data_cov = self.sample_covariance(data_raw)
+        for layer in self.rawandcov_spdnet_layers:
+            data_cov, data_raw = layer(data_cov, data_raw)
+        return data_cov, data_raw
+
+    def forward(
+        self, data_raw: torch.Tensor, data_cov: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Forward pass of the two-stream SPDnet
+
+        Parameters
+        ----------
+        data_raw : torch.Tensor of shape (..., input_dim, n_samples)
+            Batch of raw data
+
+        data_cov : torch.Tensor of shape (..., input_dim, input_dim), optional
+            Batch of SPD matrices associated with the raw data.
+            If None, the sample covariance (1/n) X X^T is used. Default is None
+
+        Returns
+        -------
+        torch.Tensor of shape (..., output_dim)
+            Output tensor
+        """
+        # Run through two-stream layers
+        data_log, data_raw = self.get_last_tensor(data_raw, data_cov)
+        # Run through final layer(s)
+        X = self.vectorization(data_log, data_raw)
+        X = self.linear(X)
+        # Apply softmax if required
+        if self.softmax:
+            X = self.softmax_layer(X)
+        return X
+
+    def register_optimizer_hook(self, optimizer: torch.optim.Optimizer) -> None:
+        """
+        Register optimizer hooks for all layers with dynamic parametrization.
+        No two-stream layer has a dynamic parametrization yet, so this does
+        nothing for now. Kept for compatibility with SPDnet training scripts.
+
+        Parameters
+        ----------
+        optimizer : torch.optim.Optimizer
+            The optimizer used for training
+        """
+        for module in self.modules():
+            if (
+                hasattr(module, "register_optimizer_hook")
+                and module is not self
+                and getattr(module, "is_dynamic", False) is True
+            ):
+                module.register_optimizer_hook(optimizer)
+
+    def __repr__(self) -> str:
+        """
+        String representation of rawandcov_SPDnet
+        """
+        return (
+            f"rawandcov_SPDnet(\n"
+            f"  input_dim={self.input_dim},\n"
+            f"  hidden_layers_size={self.hidden_layers_size},\n"
+            f"  output_dim={self.output_dim},\n"
+            f"  n_samples={self.n_samples},\n"
+            f"  softmax={self.softmax},\n"
+            f"  reeig_eps={self.reeig_eps},\n"
+            f"  reeig_mode='{self.reeig_mode}',\n"
+            f"  mixing='{self.mixing}',\n"
+            f"  mixing_alpha={self.mixing_alpha},\n"
+            f"  logeig_type='{self.logeig_type}',\n"
+            f"  device={self.device},\n"
+            f"  dtype={self.dtype},\n"
+            f"  generator={self.generator},\n"
+            f")"
+        )
+
+    def __str__(self) -> str:
+        """
+        String representation of rawandcov_SPDnet
+
+        Returns
+        -------
+        str
+            String representation of rawandcov_SPDnet
+        """
+        return self.__repr__()
+
+    def layers_str(self) -> str:
+        """Return a formatted string listing the layers of rawandcov_SPDnet."""
+        string = self.__repr__() + "\n\nrawandcov_SPDnet Layers:\n"
+        string += "------------------------\n"
+        for i, layer in enumerate(self.rawandcov_spdnet_layers):
+            string += f"  ({i}). {layer}\n"
+        string += f"  ({len(self.rawandcov_spdnet_layers)}). {self.vectorization}\n"
+        string += f"  ({len(self.rawandcov_spdnet_layers) + 1}). {self.linear}\n"
+        if self.softmax:
+            string += f"  ({len(self.rawandcov_spdnet_layers) + 2}). Softmax(dim=-1)\n"
+        return string
+
+    def create_model_name_hash(self) -> str:
+        """Creates a very short hash of the model name based on the model parameters
+
+        Returns
+        -------
+        str
+            Short hash of model name (8 characters)
+        """
+        crc_hash = zlib.crc32(self.__str__().encode("utf-8")) & 0xFFFFFFFF
+        self.model_hash = f"{crc_hash:08x}"
+        return self.model_hash
+
+    def get_model_hash(self) -> str:
+        """Returns the model hash
+
+        Returns
+        -------
+        str
+            Model hash
+        """
+        if not hasattr(self, "model_hash"):
+            self.create_model_name_hash()
+        return self.model_hash
