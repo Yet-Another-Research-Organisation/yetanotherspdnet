@@ -152,6 +152,61 @@ class TestRawAndCovSPDnet:
         )
         assert count == n_mixing
 
+    @pytest.mark.parametrize(
+        "mixing, expected",
+        [
+            ("hidden", [0.7]),
+            ("before_logeig", [0.5]),
+            ("all", [0.7, 0.5]),
+        ],
+    )
+    def test_two_mixing_alphas(self, mixing, expected, device, dtype, generator):
+        """Hidden Mixing layers use mixing_alpha, the one before LogEig uses
+        logeig_mixing_alpha"""
+        model = make_model(
+            device,
+            dtype,
+            generator,
+            mixing=mixing,
+            mixing_alpha=0.7,
+            logeig_mixing_alpha=0.5,
+        )
+        alphas = [
+            m.alpha
+            for m in model.rawandcov_spdnet_layers
+            if isinstance(m, MixingTwoStream)
+        ]
+        assert alphas == expected
+
+    def test_logeig_mixing_alpha_defaults_to_mixing_alpha(
+        self, device, dtype, generator
+    ):
+        """Without logeig_mixing_alpha, every Mixing layer uses mixing_alpha"""
+        model = make_model(device, dtype, generator, mixing="all", mixing_alpha=0.3)
+        assert model.logeig_mixing_alpha == 0.3
+        assert all(
+            m.alpha == 0.3
+            for m in model.rawandcov_spdnet_layers
+            if isinstance(m, MixingTwoStream)
+        )
+
+    def test_logeig_mixing_alpha_changes_the_output(self, device, dtype, generator):
+        """The weight before LogEig is the one used for the log"""
+        X = random_raw(5, 8, 20, dtype, generator)
+        outputs = []
+        for alpha in (0.5, 0.9):
+            g = torch.Generator().manual_seed(0)
+            model = make_model(
+                device,
+                dtype,
+                g,
+                hidden_layers_size=[4],
+                mixing="before_logeig",
+                logeig_mixing_alpha=alpha,
+            )
+            outputs.append(model(X))
+        assert not torch.allclose(outputs[0], outputs[1])
+
     def test_data_cov_default_is_sample_covariance(self, device, dtype, generator):
         """forward(X) is forward(X, (1/n) X X^T)"""
         model = make_model(device, dtype, generator)
@@ -265,6 +320,8 @@ class TestRawAndCovSPDnet:
             {"logeig_type": "blabla"},
             {"reeig_mode": "blabla"},
             {"mixing_alpha": 0.0},
+            {"logeig_mixing_alpha": 0.0},
+            {"logeig_mixing_alpha": 1.5},
             {"mixing": True},
             {"mixing": "blabla"},
             {"hidden_layers_size": []},

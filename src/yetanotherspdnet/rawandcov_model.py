@@ -27,6 +27,7 @@ class rawandcov_SPDnet(nn.Module):
         reeig_mode: str = "whitening_Q",
         mixing: str = "none",
         mixing_alpha: float = 0.5,
+        logeig_mixing_alpha: float | None = None,
         logeig_type: str = "raw",
         device: torch.device = torch.device("cpu"),
         dtype: torch.dtype = torch.float64,
@@ -81,8 +82,15 @@ class rawandcov_SPDnet(nn.Module):
             "all" (after each ReEig)
 
         mixing_alpha : float, optional
-            Fixed mixing weight of MixingTwoStream, in (0, 1].
-            Same value for all Mixing layers. Default is 0.5
+            Fixed mixing weight, in (0, 1], of the Mixing layers placed between
+            the hidden blocks ("hidden" and "all"). Same value for all of them.
+            Default is 0.5
+
+        logeig_mixing_alpha : float, optional
+            Fixed mixing weight, in (0, 1], of the Mixing layer placed just
+            before LogEig ("before_logeig" and "all"), so that LogEig takes the
+            log of :math:`\alpha\,\Sigma + (1-\alpha)\,\tfrac{1}{n} X X^\top`.
+            Default is None: same value as mixing_alpha
 
         logeig_type : str, optional
             Two-stream LogEig layer to use.
@@ -116,6 +124,9 @@ class rawandcov_SPDnet(nn.Module):
         ), f"mixing must be one of {self._MIXING_MODES}, got {mixing}"
 
         assert 0 < mixing_alpha <= 1, "mixing_alpha must be in (0, 1]"
+        if logeig_mixing_alpha is None:
+            logeig_mixing_alpha = mixing_alpha
+        assert 0 < logeig_mixing_alpha <= 1, "logeig_mixing_alpha must be in (0, 1]"
 
         self.input_dim = input_dim
         self.hidden_layers_size = hidden_layers_size
@@ -128,6 +139,7 @@ class rawandcov_SPDnet(nn.Module):
 
         self.mixing = mixing
         self.mixing_alpha = mixing_alpha
+        self.logeig_mixing_alpha = logeig_mixing_alpha
 
         self.logeig_type = logeig_type
 
@@ -163,7 +175,10 @@ class rawandcov_SPDnet(nn.Module):
             if add_mixing:
                 rawandcov_spdnet_layers.append(
                     MixingTwoStream(
-                        alpha=self.mixing_alpha,
+                        # the last block's Mixing is the one before LogEig
+                        alpha=(
+                            self.logeig_mixing_alpha if is_last else self.mixing_alpha
+                        ),
                         dim=layers_size[i + 1],
                     )
                 )
@@ -300,6 +315,7 @@ class rawandcov_SPDnet(nn.Module):
             f"  reeig_mode='{self.reeig_mode}',\n"
             f"  mixing='{self.mixing}',\n"
             f"  mixing_alpha={self.mixing_alpha},\n"
+            f"  logeig_mixing_alpha={self.logeig_mixing_alpha},\n"
             f"  logeig_type='{self.logeig_type}',\n"
             f"  device={self.device},\n"
             f"  dtype={self.dtype},\n"
