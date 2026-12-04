@@ -2,6 +2,7 @@ import pytest
 import torch
 from torch.testing import assert_close
 
+from yetanotherspdnet.functions.spd_linalg import sym_matrix_to_coordinates
 from yetanotherspdnet.nn.rawandcov_base import (
     BiMapTwoStream,
     LogEigTwoStream,
@@ -10,7 +11,7 @@ from yetanotherspdnet.nn.rawandcov_base import (
     ReEigTwoStream,
     VecTwoStream,
 )
-from yetanotherspdnet.rawandcov_model import rawandcov_SPDnet
+from yetanotherspdnet.rawandcov_model import VecLogOnly, rawandcov_SPDnet
 
 
 @pytest.fixture(scope="module")
@@ -152,22 +153,22 @@ class TestRawAndCovSPDnet:
         )
         assert count == n_mixing
 
+    @pytest.mark.parametrize("logeig_type", ["raw", "whitened"])
     @pytest.mark.parametrize(
-        "mixing, expected",
-        [
-            ("hidden", [0.7]),
-            ("before_logeig", [0.5]),
-            ("all", [0.7, 0.5]),
-        ],
+        "mixing, n_mixing",
+        [("hidden", 1), ("before_logeig", 1), ("all", 2)],
     )
-    def test_two_mixing_alphas(self, mixing, expected, device, dtype, generator):
-        """Hidden Mixing layers use mixing_alpha, the one before LogEig uses
-        logeig_mixing_alpha"""
+    def test_mixing_alpha_everywhere_but_v3(
+        self, logeig_type, mixing, n_mixing, device, dtype, generator
+    ):
+        """Without the "mixing" LogEig, every Mixing layer uses mixing_alpha,
+        even the one before LogEig"""
         model = make_model(
             device,
             dtype,
             generator,
             mixing=mixing,
+            logeig_type=logeig_type,
             mixing_alpha=0.7,
             logeig_mixing_alpha=0.5,
         )
@@ -176,13 +177,20 @@ class TestRawAndCovSPDnet:
             for m in model.rawandcov_spdnet_layers
             if isinstance(m, MixingTwoStream)
         ]
-        assert alphas == expected
+        assert alphas == [0.7] * n_mixing
 
     def test_logeig_mixing_alpha_defaults_to_mixing_alpha(
         self, device, dtype, generator
     ):
-        """Without logeig_mixing_alpha, every Mixing layer uses mixing_alpha"""
-        model = make_model(device, dtype, generator, mixing="all", mixing_alpha=0.3)
+        """Without logeig_mixing_alpha, the "mixing" LogEig uses mixing_alpha"""
+        model = make_model(
+            device,
+            dtype,
+            generator,
+            mixing="hidden",
+            logeig_type="mixing",
+            mixing_alpha=0.3,
+        )
         assert model.logeig_mixing_alpha == 0.3
         assert all(
             m.alpha == 0.3
@@ -191,7 +199,7 @@ class TestRawAndCovSPDnet:
         )
 
     def test_logeig_mixing_alpha_changes_the_output(self, device, dtype, generator):
-        """The weight before LogEig is the one used for the log"""
+        """logeig_mixing_alpha is the weight used for log M"""
         X = random_raw(5, 8, 20, dtype, generator)
         outputs = []
         for alpha in (0.5, 0.9):
@@ -201,11 +209,81 @@ class TestRawAndCovSPDnet:
                 dtype,
                 g,
                 hidden_layers_size=[4],
-                mixing="before_logeig",
+                logeig_type="mixing",
                 logeig_mixing_alpha=alpha,
             )
             outputs.append(model(X))
         assert not torch.allclose(outputs[0], outputs[1])
+
+    @pytest.mark.parametrize(
+        "mixing, expected_alphas",
+        [
+            ("none", [0.5]),
+            ("before_logeig", [0.5]),
+            ("hidden", [0.7, 0.5]),
+            ("all", [0.7, 0.5]),
+        ],
+    )
+    def test_logeig_mixing_layers(
+        self, mixing, expected_alphas, device, dtype, generator
+    ):
+        """The "mixing" LogEig always has one Mixing (logeig_mixing_alpha) just
+        before LogEig; `mixing` only controls the hidden ones"""
+        model = make_model(
+            device,
+            dtype,
+            generator,
+            mixing=mixing,
+            logeig_type="mixing",
+            mixing_alpha=0.7,
+            logeig_mixing_alpha=0.5,
+        )
+        layers = list(model.rawandcov_spdnet_layers)
+        assert isinstance(layers[-2], MixingTwoStream)
+        assert isinstance(layers[-1], LogEigTwoStream)
+        alphas = [m.alpha for m in layers if isinstance(m, MixingTwoStream)]
+        assert alphas == expected_alphas
+        assert isinstance(model.vectorization, VecLogOnly)
+
+    @pytest.mark.parametrize("hidden_layers", [[5], [6, 4]])
+    def test_logeig_mixing_output(self, hidden_layers, device, dtype, generator):
+        """The classifier only sees coord(log M), with
+        M = alpha Sigma + (1 - alpha) (1/n) X X^T"""
+        model = make_model(
+            device,
+            dtype,
+            generator,
+            hidden_layers_size=hidden_layers,
+            logeig_type="mixing",
+            logeig_mixing_alpha=0.3,
+        )
+        n_last = hidden_layers[-1]
+        assert model.linear.in_features == n_last * (n_last + 1) // 2
+        X = random_raw(5, 8, 20, dtype, generator)
+        out = model(X)
+        assert out.shape == (5, 3)
+        assert torch.isfinite(out).all()
+        # coord(log M) is what the linear layer receives
+        sigma, raw = X @ X.transpose(-1, -2) / 20, X
+        for layer in list(model.rawandcov_spdnet_layers)[:-2]:
+            sigma, raw = layer(sigma, raw)
+        M = 0.3 * sigma + 0.7 * raw @ raw.transpose(-1, -2) / 20
+        eigvals, eigvecs = torch.linalg.eigh(M)
+        log_m = eigvecs @ torch.diag_embed(torch.log(eigvals)) @ eigvecs.mT
+        assert_close(
+            out, model.linear(sym_matrix_to_coordinates(log_m)), rtol=1e-6, atol=1e-8
+        )
+
+    def test_logeig_mixing_backward(self, device, dtype, generator):
+        """With the "mixing" LogEig, gradients still reach the BiMap and X"""
+        model = make_model(device, dtype, generator, logeig_type="mixing")
+        X = random_raw(6, 8, 20, dtype, generator).requires_grad_(True)
+        target = torch.randint(0, 3, (6,), generator=generator)
+        torch.nn.functional.cross_entropy(model(X), target).backward()
+        for name, param in model.named_parameters():
+            assert param.grad is not None, name
+            assert torch.isfinite(param.grad).all(), name
+        assert torch.isfinite(X.grad).all() and X.grad.abs().sum() > 0
 
     def test_data_cov_default_is_sample_covariance(self, device, dtype, generator):
         """forward(X) is forward(X, (1/n) X X^T)"""

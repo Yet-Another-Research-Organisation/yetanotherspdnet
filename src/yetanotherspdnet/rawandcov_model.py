@@ -3,6 +3,7 @@ import zlib
 import torch
 from torch import nn
 
+from yetanotherspdnet.functions.spd_linalg import SymMatrixToCoordinates
 from yetanotherspdnet.nn.rawandcov_base import (
     BiMapTwoStream,
     LogEigTwoStream,
@@ -11,6 +12,38 @@ from yetanotherspdnet.nn.rawandcov_base import (
     ReEigTwoStream,
     VecTwoStream,
 )
+
+
+class VecLogOnly(nn.Module):
+    r"""
+    Vectorization of the covariance stream only:
+    :math:`(L, W) \mapsto z = \mathrm{coord}(L)`. The raw stream is dropped.
+    The layer has no parameter.
+    """
+
+    def forward(
+        self,
+        data_sym: torch.Tensor,
+        data_raw: torch.Tensor,  # noqa: ARG002 (same interface as VecTwoStream)
+    ) -> torch.Tensor:
+        """
+        Parameters
+        ----------
+        data_sym : torch.Tensor of shape (..., n_features, n_features)
+            Batch of symmetric matrices
+
+        data_raw : torch.Tensor of shape (..., n_features, n_samples)
+            Batch of raw data (not used)
+
+        Returns
+        -------
+        data_vec : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+            Euclidean orthonormal coordinates of data_sym
+        """
+        return SymMatrixToCoordinates.apply(data_sym)
+
+    def __repr__(self) -> str:
+        return "VecLogOnly()"
 
 
 class rawandcov_SPDnet(nn.Module):
@@ -82,21 +115,24 @@ class rawandcov_SPDnet(nn.Module):
             "all" (after each ReEig)
 
         mixing_alpha : float, optional
-            Fixed mixing weight, in (0, 1], of the Mixing layers placed between
-            the hidden blocks ("hidden" and "all"). Same value for all of them.
-            Default is 0.5
+            Fixed mixing weight, in (0, 1], of every MixingTwoStream layer added
+            by the `mixing` option. Same value for all of them. Default is 0.5
 
         logeig_mixing_alpha : float, optional
-            Fixed mixing weight, in (0, 1], of the Mixing layer placed just
-            before LogEig ("before_logeig" and "all"), so that LogEig takes the
-            log of :math:`\alpha\,\Sigma + (1-\alpha)\,\tfrac{1}{n} X X^\top`.
+            Fixed mixing weight, in (0, 1], of the "mixing" LogEig only
+            (logeig_type="mixing"), which classifies log M with
+            :math:`M = \alpha\,\Sigma + (1-\alpha)\,\tfrac{1}{n} X X^\top`.
             Default is None: same value as mixing_alpha
 
         logeig_type : str, optional
             Two-stream LogEig layer to use.
             Default is "raw".
-            Choices are: "raw" (LogEigTwoStream, (log Sigma, X)) and
-            "whitened" (LogEigWhitenedTwoStream, (log Sigma, Sigma^{-1/2} X))
+            Choices are: "raw" (LogEigTwoStream, (log Sigma, X)),
+            "whitened" (LogEigWhitenedTwoStream, (log Sigma, Sigma^{-1/2} X)) and
+            "mixing" (log M only, with
+            M = alpha Sigma + (1 - alpha) (1/n) X X^T and alpha =
+            logeig_mixing_alpha: a Mixing layer is always placed before LogEig
+            and the raw stream is not fed to the classifier)
 
         device : torch.device, optional
             Device to run model on. Default is torch.device('cpu')
@@ -113,7 +149,8 @@ class rawandcov_SPDnet(nn.Module):
         assert logeig_type in [
             "raw",
             "whitened",
-        ], f"logeig_type must be 'raw' or 'whitened', got {logeig_type}"
+            "mixing",
+        ], f"logeig_type must be 'raw', 'whitened' or 'mixing', got {logeig_type}"
 
         assert (
             reeig_mode in ReEigTwoStream._MODES
@@ -169,21 +206,29 @@ class rawandcov_SPDnet(nn.Module):
                 )
             )
             is_last = i == n_blocks - 1
-            add_mixing = self.mixing == "all" or (
-                self.mixing == ("before_logeig" if is_last else "hidden")
-            )
+            if is_last:
+                # the "mixing" LogEig always takes the log of the mixed matrix
+                add_mixing = self.logeig_type == "mixing" or self.mixing in (
+                    "all",
+                    "before_logeig",
+                )
+            else:
+                add_mixing = self.mixing in ("all", "hidden")
             if add_mixing:
                 rawandcov_spdnet_layers.append(
                     MixingTwoStream(
-                        # the last block's Mixing is the one before LogEig
+                        # logeig_mixing_alpha only for the Mixing of the "mixing"
+                        # LogEig (log M only); mixing_alpha everywhere else
                         alpha=(
-                            self.logeig_mixing_alpha if is_last else self.mixing_alpha
+                            self.logeig_mixing_alpha
+                            if is_last and self.logeig_type == "mixing"
+                            else self.mixing_alpha
                         ),
                         dim=layers_size[i + 1],
                     )
                 )
 
-        if self.logeig_type == "raw":
+        if self.logeig_type in ("raw", "mixing"):
             rawandcov_spdnet_layers.append(
                 LogEigTwoStream(dim=self.hidden_layers_size[-1])
             )
@@ -196,9 +241,15 @@ class rawandcov_SPDnet(nn.Module):
 
         # Create final layer(s)
         n_last = self.hidden_layers_size[-1]
-        self.vectorization = VecTwoStream()
+        if self.logeig_type == "mixing":
+            # log M only: the raw stream is not fed to the classifier
+            self.vectorization = VecLogOnly()
+            n_linear = n_last * (n_last + 1) // 2
+        else:
+            self.vectorization = VecTwoStream()
+            n_linear = n_last * (n_last + 1) // 2 + n_last * self.n_samples
         self.linear = nn.Linear(
-            n_last * (n_last + 1) // 2 + n_last * self.n_samples,
+            n_linear,
             self.output_dim,
             dtype=self.dtype,
             device=self.device,
