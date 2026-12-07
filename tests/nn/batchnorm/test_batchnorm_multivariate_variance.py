@@ -291,6 +291,83 @@ class TestBatchNormSPDMeanMultivariateVariance:
             # Transformation not keeping tensor in that case
             return
 
+    @pytest.mark.parametrize("n_features, cond", [(10, 1000)])
+    @pytest.mark.parametrize(
+        "mean_type, mean_options",
+        [
+            ("affine_invariant", {"n_iterations": 30}),
+            ("affine_invariant_gevd", {"n_iterations": 30}),
+            ("log_euclidean", None),
+        ],
+    )
+    @pytest.mark.parametrize("norm_and_bias_mode", ["whitening", "parallel_transport"])
+    def test_full_tensor_normalization(
+        self,
+        n_features,
+        cond,
+        mean_type,
+        mean_options,
+        norm_and_bias_mode,
+        device,
+        dtype,
+        generator,
+    ):
+        """
+        Test that normalization with full tensor works as expected
+        """
+        dim = n_features * (n_features + 1) // 2
+        n_matrices = 2 * dim
+
+        momentum = 0.1
+        layer = batchnorm.BatchNormSPDMeanMultivariateVariance(
+            n_features,
+            mean_type,
+            mean_options,
+            momentum=momentum,
+            norm_and_bias_mode=norm_and_bias_mode,
+            tensor_format="full",
+            tensor_full_mode="adaptive",
+            tensor_adaptive_momentum=1,
+            device=device,
+            dtype=dtype,
+        )
+        X = random_SPD(
+            n_features,
+            n_matrices,
+            cond=cond,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+
+        output = layer(X)
+
+        if mean_type == "affine_invariant":
+            # for affine-invariant mean, we can do this check only if good quality estimation, i.e.,
+            # a sufficient number of iterations
+            G_output = affine_invariant_mean(output, n_iterations=30)
+            # Fisher vectors
+            data_fisher_output = AffineInvariantLogCoordinates(output, G_output)
+        if mean_type == "affine_invariant_gevd":
+            # for affine-invariant mean, we can do this check only if good quality estimation, i.e.,
+            # a sufficient number of iterations
+            G_output = affine_invariant_mean_gevd(output, n_iterations=30)
+            # Fisher vectors
+            data_fisher_output = AffineInvariantLogCoordinates(output, G_output)
+        elif mean_type == "log_euclidean":
+            # This work only when norm_and_bias_mode is "parallel_transport"
+            if norm_and_bias_mode == "parallel_transport":
+                G_output = log_euclidean_mean(output)
+                data_fisher_output = LogEuclideanLogCoordinates(output, G_output)
+            else:
+                return
+
+        # test mean
+        assert_close(G_output, layer.Covbias)
+        # test tensor
+        TensorCov = SampleCovariance.apply(data_fisher_output)
+        assert_close(TensorCov, layer.Tensorbias)
+
     @pytest.mark.parametrize("n_matrices", [30])
     @pytest.mark.parametrize("n_features, cond", [(10, 1000)])
     @pytest.mark.parametrize(

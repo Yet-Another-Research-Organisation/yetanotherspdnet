@@ -429,6 +429,7 @@ class TestBatchNormSPDMeanScalarVariance:
             ),
         ],
     )
+    @pytest.mark.parametrize("mean_norm_only", [True, False])
     @pytest.mark.parametrize("norm_and_bias_mode", ["whitening", "parallel_transport"])
     @pytest.mark.parametrize(
         "norm_strategy, minibatch_mode",
@@ -448,6 +449,7 @@ class TestBatchNormSPDMeanScalarVariance:
         cond,
         mean_type,
         mean_options,
+        mean_norm_only,
         norm_and_bias_mode,
         norm_strategy,
         minibatch_mode,
@@ -465,7 +467,7 @@ class TestBatchNormSPDMeanScalarVariance:
             mean_type,
             mean_options,
             momentum=0.1,
-            mean_norm_only=False,
+            mean_norm_only=mean_norm_only,
             norm_and_bias_mode=norm_and_bias_mode,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
@@ -496,8 +498,17 @@ class TestBatchNormSPDMeanScalarVariance:
         loss.backward()
         optimizer.step()
 
-        # Check that Covbias and stdScalarbias changed
-        assert not torch.allclose(layer.Covbias, initial_Covbias)
+        if mean_norm_only:
+            # Check that Covbias has not changed and equal identity
+            assert torch.allclose(layer.Covbias, initial_Covbias)
+            assert torch.allclose(
+                layer.Covbias, torch.eye(n_features, device=device, dtype=dtype)
+            )
+        else:
+            # Check that Covbias changed
+            assert not torch.allclose(layer.Covbias, initial_Covbias)
+
+        # Check that stdScalarbias changed
         assert not torch.allclose(layer.stdScalarbias, initial_stdScalarbias)
 
     @pytest.mark.parametrize("n_features", [100])

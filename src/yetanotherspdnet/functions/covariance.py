@@ -4,7 +4,9 @@ from torch.autograd import Function
 from yetanotherspdnet.functions.spd_linalg import symmetrize
 
 
-def sample_covariance(data: torch.Tensor, assume_centered: bool = True) -> torch.Tensor:
+def sample_covariance(
+    data: torch.Tensor, assume_centered: bool = False
+) -> torch.Tensor:
     """
     Sample covariance matrix
 
@@ -36,7 +38,7 @@ class SampleCovariance(Function):
     """
 
     @staticmethod
-    def forward(ctx, data: torch.Tensor, assume_centered: bool = True) -> torch.Tensor:
+    def forward(ctx, data: torch.Tensor, assume_centered: bool = False) -> torch.Tensor:
         """
         Forward pass of the sample covariance matrix
 
@@ -90,7 +92,7 @@ class SampleCovariance(Function):
 
 
 def ledoit_wolf_covariance(
-    data: torch.Tensor, assume_centered: bool = True
+    data: torch.Tensor, assume_centered: bool = False
 ) -> torch.Tensor:
     """
     Ledoit-Wolf covariance estimator
@@ -137,7 +139,7 @@ class LedoitWolfCovariance(Function):
     """
 
     @staticmethod
-    def forward(ctx, data: torch.Tensor, assume_centered: bool = True):
+    def forward(ctx, data: torch.Tensor, assume_centered: bool = False):
         """
         Forward pass of the Ledoit-Wolf covariance estimator
 
@@ -255,7 +257,7 @@ class LedoitWolfCovariance(Function):
         )
 
 
-def sample_variance(data: torch.Tensor, assume_centered: bool = True) -> torch.Tensor:
+def sample_variance(data: torch.Tensor, assume_centered: bool = False) -> torch.Tensor:
     """
     Sample variance vector
 
@@ -287,7 +289,7 @@ class SampleVariance(Function):
     """
 
     @staticmethod
-    def forward(ctx, data: torch.Tensor, assume_centered: bool = True) -> torch.Tensor:
+    def forward(ctx, data: torch.Tensor, assume_centered: bool = False) -> torch.Tensor:
         """
         Forwad pass of the sample variance vector estimator
 
