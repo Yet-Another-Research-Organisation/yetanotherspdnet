@@ -7,7 +7,12 @@ from utils import is_spd, is_symmetric
 from yetanotherspdnet.functions.spd_geometries.affine_invariant import (
     affine_invariant_mean_2points,
 )
-from yetanotherspdnet.functions.spd_linalg import sqrtm_SPD, sym_matrix_to_coordinates
+from yetanotherspdnet.functions.spd_linalg import (
+    inv_sqrtm_SPD,
+    logm_SPD,
+    sqrtm_SPD,
+    sym_matrix_to_coordinates,
+)
 from yetanotherspdnet.random.spd import random_DPD, random_SPD
 from yetanotherspdnet.random.stiefel import random_stiefel
 
@@ -986,7 +991,7 @@ class TestSymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates:
         loss.backward()
 
         G_sqrtm = sqrtm_SPD(G)[0]
-        expected = sym_matrix_to_coordinates(-G_sqrtm @ G.grad @ G_sqrtm / 2)
+        expected = sym_matrix_to_coordinates(-G_sqrtm @ G.grad @ G_sqrtm)
 
         assert_close(vectors_auto, expected)
         assert_close(vectors_manual, expected)
@@ -1042,6 +1047,280 @@ class TestSymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates:
         assert torch.isfinite(X_auto.grad).all()
         assert is_symmetric(X_manual.grad)
         assert is_symmetric(X_auto.grad)
+        assert_close(X_manual.grad, X_auto.grad)
+
+        assert G_manual.grad is not None
+        assert G_auto.grad is not None
+        assert torch.isfinite(G_manual.grad).all()
+        assert torch.isfinite(G_auto.grad).all()
+        assert is_symmetric(G_manual.grad)
+        assert is_symmetric(G_auto.grad)
+        assert_close(G_manual.grad, G_auto.grad)
+
+
+class TestSymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates:
+    """
+    Test suite for inverse map of symmetrized Kullback-Leibler Fisher vectors.
+    """
+
+    @pytest.mark.parametrize("n_matrices", [1, 2])
+    @pytest.mark.parametrize("n_features, cond", [(5, 1000)])
+    def test_forward_shape(
+        self, n_matrices, n_features, cond, device, dtype, generator
+    ):
+        """
+        Test that the output has correct structure
+        """
+        data = torch.squeeze(
+            torch.randn(
+                (n_matrices, n_features * (n_features + 1) // 2),
+                device=device,
+                dtype=dtype,
+                generator=generator,
+            )
+        )
+        reference_point = random_SPD(
+            n_features,
+            n_matrices=1,
+            cond=cond,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+
+        X_auto = kullback_leibler_symmetrized.symmetrized_kullback_leibler_fisher_vector_inverse_map_coordinates(
+            data, reference_point
+        )
+        X_manual = kullback_leibler_symmetrized.SymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates(
+            data, reference_point
+        )
+
+        assert X_auto.dim() == data.dim() + 1
+        if n_matrices > 1:
+            assert X_auto.shape[0] == n_matrices
+        assert X_auto.shape[-1] == n_features
+        assert X_auto.shape[-2] == n_features
+        assert X_auto.device == data.device
+        assert X_auto.dtype == data.dtype
+
+        assert X_manual.dim() == data.dim() + 1
+        if n_matrices > 1:
+            assert X_manual.shape[0] == n_matrices
+        assert X_manual.shape[-1] == n_features
+        assert X_manual.shape[-2] == n_features
+        assert X_manual.device == data.device
+        assert X_manual.dtype == data.dtype
+
+        assert_close(X_auto, X_manual)
+        assert_close(
+            kullback_leibler_symmetrized.symmetrized_kullback_leibler_fisher_vector_affine_invariant_coordinates(
+                X_auto, reference_point
+            ),
+            data,
+        )
+        assert_close(
+            kullback_leibler_symmetrized.symmetrized_kullback_leibler_fisher_vector_affine_invariant_coordinates(
+                X_manual, reference_point
+            ),
+            data,
+        )
+
+    @pytest.mark.parametrize("n_features, cond", [(100, 1000)])
+    def test_self_inv_fv_map(self, n_features, cond, device, dtype, generator):
+        """
+        Test that the inverse map of zero is reference_point
+        """
+        reference_point = random_SPD(
+            n_features,
+            n_matrices=1,
+            cond=cond,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+        zero_vec = torch.zeros(
+            (n_features * (n_features + 1) // 2), device=device, dtype=dtype
+        )
+        X_manual = kullback_leibler_symmetrized.SymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates(
+            zero_vec, reference_point
+        )
+        X_auto = kullback_leibler_symmetrized.symmetrized_kullback_leibler_fisher_vector_inverse_map_coordinates(
+            zero_vec, reference_point
+        )
+
+        assert_close(X_manual, reference_point)
+        assert_close(X_auto, reference_point)
+
+    @pytest.mark.parametrize("n_matrices", [1, 30])
+    @pytest.mark.parametrize("n_features, cond", [(100, 1000)])
+    def test_diagonal_matrices(
+        self, n_matrices, n_features, cond, device, dtype, generator
+    ):
+        """
+        Test that it works as expected for diagonal matrices
+        """
+        diagvals_data = torch.squeeze(
+            torch.randn((n_matrices, n_features), device=device, dtype=dtype)
+        )
+        data = sym_matrix_to_coordinates(torch.diag_embed(diagvals_data))
+        reference_point = random_DPD(
+            n_features,
+            n_matrices=1,
+            cond=cond,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+        diagvals_ref = reference_point.diagonal(dim1=-1, dim2=-2)
+
+        X_manual = kullback_leibler_symmetrized.SymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates(
+            data, reference_point
+        )
+        X_auto = kullback_leibler_symmetrized.symmetrized_kullback_leibler_fisher_vector_inverse_map_coordinates(
+            data, reference_point
+        )
+
+        expected = torch.diag_embed(
+            torch.exp(torch.asinh(diagvals_data)) * diagvals_ref
+        )
+
+        assert_close(X_manual, expected)
+        assert_close(X_auto, expected)
+
+    @pytest.mark.parametrize("n_matrices", [1, 30])
+    @pytest.mark.parametrize("n_features, cond", [(100, 1000)])
+    def test_commuting_matrices(
+        self, n_matrices, n_features, cond, device, dtype, generator
+    ):
+        """
+        Test that it works as expected for commuting matrices
+        """
+        diagvals_data = torch.squeeze(
+            torch.randn((n_matrices, n_features), device=device, dtype=dtype)
+        )
+        diagmats = torch.diag_embed(diagvals_data)
+
+        diagref = random_DPD(
+            n_features,
+            n_matrices=1,
+            cond=cond,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+        diagvals_ref = diagref.diagonal(dim1=-1, dim2=-2)
+
+        eigvecs = random_stiefel(
+            n_features,
+            n_features,
+            n_matrices=1,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+
+        data = sym_matrix_to_coordinates(eigvecs @ diagmats @ eigvecs.transpose(-2, -1))
+        reference_point = eigvecs @ diagref @ eigvecs.transpose(-2, -1)
+
+        X_manual = kullback_leibler_symmetrized.SymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates(
+            data, reference_point
+        )
+        X_auto = kullback_leibler_symmetrized.symmetrized_kullback_leibler_fisher_vector_inverse_map_coordinates(
+            data, reference_point
+        )
+
+        expected = (
+            eigvecs
+            @ torch.diag_embed(torch.exp(torch.asinh(diagvals_data)) * diagvals_ref)
+            @ eigvecs.transpose(-2, -1)
+        )
+
+        assert_close(X_manual, expected)
+        assert_close(X_auto, expected)
+
+    @pytest.mark.parametrize("n_matrices", [1, 30])
+    @pytest.mark.parametrize("n_features, cond", [(100, 1000)])
+    def test_general_case(self, n_matrices, n_features, cond, device, dtype, generator):
+        """
+        Test that it works as expected in general case
+        """
+        reference_point = random_SPD(
+            n_features,
+            n_matrices=1,
+            cond=cond,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+        data = random_SPD(
+            n_features,
+            n_matrices,
+            cond=cond,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+        tangent_vectors = kullback_leibler_symmetrized.symmetrized_kullback_leibler_fisher_vector_affine_invariant_coordinates(
+            data, reference_point
+        )
+        X_manual = kullback_leibler_symmetrized.SymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates(
+            tangent_vectors, reference_point
+        )
+        X_auto = kullback_leibler_symmetrized.symmetrized_kullback_leibler_fisher_vector_inverse_map_coordinates(
+            tangent_vectors, reference_point
+        )
+
+        assert_close(X_manual, data)
+        assert_close(X_auto, data)
+
+    @pytest.mark.parametrize("n_matrices", [1, 30])
+    @pytest.mark.parametrize("n_features, cond", [(100, 1000)])
+    def test_backward(self, n_matrices, n_features, cond, device, dtype, generator):
+        """
+        Test that backward works as expected
+        """
+        tangent_vectors = torch.squeeze(
+            torch.randn(
+                (n_matrices, n_features * (n_features + 1) // 2),
+                device=device,
+                dtype=dtype,
+                generator=generator,
+            )
+        )
+        reference_point = random_SPD(
+            n_features,
+            n_matrices=1,
+            cond=cond,
+            device=device,
+            dtype=dtype,
+            generator=generator,
+        )
+        X_manual = tangent_vectors.clone().detach()
+        X_manual.requires_grad = True
+        X_auto = tangent_vectors.clone().detach()
+        X_auto.requires_grad = True
+
+        G_manual = reference_point.clone().detach()
+        G_manual.requires_grad = True
+        G_auto = reference_point.clone().detach()
+        G_auto.requires_grad = True
+
+        Y_manual = kullback_leibler_symmetrized.SymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates(
+            X_manual, G_manual
+        )
+        Y_auto = kullback_leibler_symmetrized.symmetrized_kullback_leibler_fisher_vector_inverse_map_coordinates(
+            X_auto, G_auto
+        )
+
+        loss_manual = torch.norm(Y_manual)
+        loss_manual.backward()
+        loss_auto = torch.norm(Y_auto)
+        loss_auto.backward()
+
+        assert X_manual.grad is not None
+        assert X_auto.grad is not None
+        assert torch.isfinite(X_manual.grad).all()
+        assert torch.isfinite(X_auto.grad).all()
         assert_close(X_manual.grad, X_auto.grad)
 
         assert G_manual.grad is not None

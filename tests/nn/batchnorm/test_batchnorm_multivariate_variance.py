@@ -278,8 +278,6 @@ class TestBatchNormSPDMeanMultivariateVariance:
                     output, G_output
                 )
             )
-            # Transformation not keeping mean and tensor in that case
-            return
 
         # test mean
         assert_close(G_output, layer.Covbias)
@@ -298,6 +296,7 @@ class TestBatchNormSPDMeanMultivariateVariance:
             ("affine_invariant", {"n_iterations": 30}),
             ("affine_invariant_gevd", {"n_iterations": 30}),
             ("log_euclidean", None),
+            ("geometric_arithmetic_harmonic", None),
         ],
     )
     @pytest.mark.parametrize("norm_and_bias_mode", ["whitening", "parallel_transport"])
@@ -348,7 +347,7 @@ class TestBatchNormSPDMeanMultivariateVariance:
             G_output = affine_invariant_mean(output, n_iterations=30)
             # Fisher vectors
             data_fisher_output = AffineInvariantLogCoordinates(output, G_output)
-        if mean_type == "affine_invariant_gevd":
+        elif mean_type == "affine_invariant_gevd":
             # for affine-invariant mean, we can do this check only if good quality estimation, i.e.,
             # a sufficient number of iterations
             G_output = affine_invariant_mean_gevd(output, n_iterations=30)
@@ -361,6 +360,16 @@ class TestBatchNormSPDMeanMultivariateVariance:
                 data_fisher_output = LogEuclideanLogCoordinates(output, G_output)
             else:
                 return
+        elif mean_type == "geometric_arithmetic_harmonic":
+            # for affine-invariant mean, we can do this check only if good quality estimation, i.e.,
+            # a sufficient number of iterations
+            G_output = geometric_arithmetic_harmonic_mean(output)
+            # Fisher vectors
+            data_fisher_output = (
+                SymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates(
+                    output, G_output
+                )
+            )
 
         # test mean
         assert_close(G_output, layer.Covbias)

@@ -2,13 +2,19 @@ import torch
 from torch.autograd import Function
 
 from yetanotherspdnet.functions.spd_linalg import (
+    Coloring,
     CongruenceSPD,
     InvmSPD,
     SqrtmAndInvSqrtmSPD,
+    SymCoordinatesToMatrix,
     SymMatrixToCoordinates,
+    coloring,
     congruence_SPD,
+    eigh_operation,
+    eigh_operation_grad,
     invm_SPD,
     sqrtm_and_inv_sqrtm_SPD,
+    sym_coordinates_to_matrix,
     sym_matrix_to_coordinates,
 )
 
@@ -280,7 +286,7 @@ def symmetrized_kullback_leibler_fisher_vector_affine_invariant_coordinates(
     G_sqrtm, G_inv_sqrtm, _, _ = sqrtm_and_inv_sqrtm_SPD(reference_point)
     data_transf1 = congruence_SPD(data, G_inv_sqrtm)
     data_transf2 = congruence_SPD(data_invm, G_sqrtm)
-    return sym_matrix_to_coordinates(data_transf1 - data_transf2) / 4
+    return sym_matrix_to_coordinates(data_transf1 - data_transf2) / 2
 
 
 def SymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates(
@@ -306,4 +312,107 @@ def SymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates(
     G_sqrtm, G_inv_sqrtm = SqrtmAndInvSqrtmSPD.apply(reference_point)
     data_transf1 = CongruenceSPD.apply(data, G_inv_sqrtm)
     data_transf2 = CongruenceSPD.apply(data_invm, G_sqrtm)
-    return SymMatrixToCoordinates.apply(data_transf1 - data_transf2) / 4
+    return SymMatrixToCoordinates.apply(data_transf1 - data_transf2) / 2
+
+
+def symmetrized_kullback_leibler_fisher_vector_inverse_map_coordinates(
+    data_coordinates: torch.Tensor, reference_point: torch.Tensor
+) -> torch.Tensor:
+    """
+    Inverse map of the Fisher vectors in coordinates.
+
+    Parameters
+    ----------
+    data_coordinates : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+        Batch of coordinates at reference_point
+
+    reference_point : torch.Tensor of shape (n_features, n_features)
+        SPD matrix
+
+    Returns
+    -------
+    data : torch.Tensor of shape (..., n_features, n_features)
+        Batch of SPD matrices
+    """
+    n_features = reference_point.shape[0]
+    data_mat = sym_coordinates_to_matrix(data_coordinates, n_features)
+    eigvals, eigvecs = torch.linalg.eigh(data_mat)
+    f = lambda x: x + torch.sqrt(x * x + 1)
+    data_transf = eigh_operation(eigvals, eigvecs, f)
+    return coloring(data_transf, reference_point)
+
+
+class AuxSKLFVInverseMapCoordinates(Function):
+    """
+    Auxiliary function to compute inverse map of Fisher vectors in coordinates
+    """
+
+    @staticmethod
+    def forward(ctx, data: torch.Tensor) -> torch.Tensor:
+        """
+        Forward pass of auxiliary function
+
+        Parameters
+        ----------
+        ctx : torch.autograd.function._ContextMethodMixin
+            Context object to retrieve tensors saved during the forward pass
+
+        data : torch.Tensor of shape (..., n_features, n_features)
+            Batch of symmetric matrices
+
+        Returns
+        -------
+        data_transf : torch.Tensor of shape (..., n_features, n_features)
+            Batch of symmetric matrices
+        """
+        eigvals, eigvecs = torch.linalg.eigh(data)
+        f = lambda x: x + torch.sqrt(x * x + 1)
+        ctx.save_for_backward(eigvals, eigvecs)
+        return eigh_operation(eigvals, eigvecs, f)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
+        """
+        Backward pass of auxiliary function
+
+        Parameters
+        ----------
+        ctx : torch.autograd.function._ContextMethodMixin
+            Context object to retrieve tensors saved during the forward pass
+
+        grad_output : torch.Tensor of shape (..., n_features, n_features)
+            Gradient of the loss wrt the output
+
+        Returns
+        -------
+        grad_input : torch.Tensor of shape (..., n_features, n_features)
+            Gradient of the loss wrt the input
+        """
+        eigvals, eigvecs = ctx.saved_tensors
+        f = lambda x: x + torch.sqrt(x * x + 1)
+        f_deriv = lambda x: 1 + x / (torch.sqrt(x * x + 1))
+        return eigh_operation_grad(grad_output, eigvals, eigvecs, f, f_deriv)
+
+
+def SymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates(
+    data_coordinates: torch.Tensor, reference_point: torch.Tensor
+) -> torch.Tensor:
+    """
+    Inverse map of the Fisher vectors in coordinates.
+
+    Parameters
+    ----------
+    data_coordinates : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+        Batch of coordinates at reference_point
+
+    reference_point : torch.Tensor of shape (n_features, n_features)
+        SPD matrix
+
+    Returns
+    -------
+    data : torch.Tensor of shape (..., n_features, n_features)
+        Batch of SPD matrices
+    """
+    data_mat = SymCoordinatesToMatrix.apply(data_coordinates, reference_point.shape[0])
+    data_transf = AuxSKLFVInverseMapCoordinates.apply(data_mat)
+    return Coloring.apply(data_transf, reference_point)

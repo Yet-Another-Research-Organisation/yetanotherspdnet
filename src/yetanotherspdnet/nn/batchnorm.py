@@ -31,6 +31,7 @@ from yetanotherspdnet.functions.spd_geometries.kullback_leibler_symmetrized impo
     GeometricArithmeticHarmonicMean,
     GeometricEuclideanHarmonicCurve,
     SymmetrizedKullbackLeiblerFisherVectorAffineInvariantCoordinates,
+    SymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates,
     SymmetrizedKullbackLeiblerStdScalar,
 )
 from yetanotherspdnet.functions.spd_geometries.log_euclidean import (
@@ -1218,7 +1219,7 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         "log_euclidean": LogEuclideanExpCoordinates,
         "arithmetic": AffineInvariantExpCoordinates,
         "harmonic": AffineInvariantExpCoordinates,
-        "geometric_arithmetic_harmonic": AffineInvariantExpCoordinates,
+        "geometric_arithmetic_harmonic": SymmetrizedKullbackLeiblerFisherVectorInverseMapCoordinates,
     }
 
     def __init__(
