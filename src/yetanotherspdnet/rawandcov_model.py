@@ -61,6 +61,8 @@ class rawandcov_SPDnet(nn.Module):
         mixing: str = "none",
         mixing_alpha: float = 0.5,
         logeig_mixing_alpha: float | None = None,
+        mixing_estimator: str = "scm",
+        mixing_assume_centered: bool = False,
         logeig_type: str = "raw",
         device: torch.device = torch.device("cpu"),
         dtype: torch.dtype = torch.float64,
@@ -124,6 +126,16 @@ class rawandcov_SPDnet(nn.Module):
             :math:`M = \alpha\,\Sigma + (1-\alpha)\,\tfrac{1}{n} X X^\top`.
             Default is None: same value as mixing_alpha
 
+        mixing_estimator : str, optional
+            Covariance estimator of the raw data used by every MixingTwoStream
+            layer: "scm" (sample covariance matrix (1/n) X X^T) or
+            "ledoit_wolf" (Ledoit-Wolf shrinkage). Default is "scm"
+
+        mixing_assume_centered : bool, optional
+            assume_centered of every MixingTwoStream layer. False: X is
+            recentered and divided by n - 1 before the estimator. True: X is
+            used as it is, divided by n. Default is False
+
         logeig_type : str, optional
             Two-stream LogEig layer to use.
             Default is "raw".
@@ -164,6 +176,10 @@ class rawandcov_SPDnet(nn.Module):
         if logeig_mixing_alpha is None:
             logeig_mixing_alpha = mixing_alpha
         assert 0 < logeig_mixing_alpha <= 1, "logeig_mixing_alpha must be in (0, 1]"
+        assert mixing_estimator in MixingTwoStream._ESTIMATORS, (
+            f"mixing_estimator must be one of {MixingTwoStream._ESTIMATORS}, "
+            f"got {mixing_estimator}"
+        )
 
         self.input_dim = input_dim
         self.hidden_layers_size = hidden_layers_size
@@ -177,6 +193,8 @@ class rawandcov_SPDnet(nn.Module):
         self.mixing = mixing
         self.mixing_alpha = mixing_alpha
         self.logeig_mixing_alpha = logeig_mixing_alpha
+        self.mixing_estimator = mixing_estimator
+        self.mixing_assume_centered = mixing_assume_centered
 
         self.logeig_type = logeig_type
 
@@ -225,6 +243,8 @@ class rawandcov_SPDnet(nn.Module):
                             else self.mixing_alpha
                         ),
                         dim=layers_size[i + 1],
+                        estimator=self.mixing_estimator,
+                        assume_centered=self.mixing_assume_centered,
                     )
                 )
 
@@ -367,6 +387,8 @@ class rawandcov_SPDnet(nn.Module):
             f"  mixing='{self.mixing}',\n"
             f"  mixing_alpha={self.mixing_alpha},\n"
             f"  logeig_mixing_alpha={self.logeig_mixing_alpha},\n"
+            f"  mixing_estimator='{self.mixing_estimator}',\n"
+            f"  mixing_assume_centered={self.mixing_assume_centered},\n"
             f"  logeig_type='{self.logeig_type}',\n"
             f"  device={self.device},\n"
             f"  dtype={self.dtype},\n"

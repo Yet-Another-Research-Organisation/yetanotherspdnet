@@ -339,6 +339,101 @@ class TestMixingTwoStream:
         assert Sigma.grad is not None and Sigma.grad.shape == Sigma.shape
         assert X.grad is not None and X.grad.shape == X.shape
 
+    def test_invalid_estimator(self):
+        """Only "scm" and "ledoit_wolf" are allowed."""
+        with pytest.raises(AssertionError):
+            nn_rawandcov.MixingTwoStream(estimator="oas")
+
+    def test_scm_is_the_recentered_sample_covariance(self, device, dtype, generator):
+        """estimator="scm": P = alpha Sigma + (1 - alpha) Xc Xc^T / (n - 1)."""
+        n_features, n_samples = 10, 30
+        X, Sigma = _raw_and_cov((5,), n_features, n_samples, device, dtype, generator)
+        X = X + 3.0  # a mean that the Mixing must remove
+        layer = nn_rawandcov.MixingTwoStream(alpha=0.3, estimator="scm")
+        P, _ = layer(Sigma, X)
+        Xc = X - X.mean(dim=-1, keepdim=True)
+        expected = 0.3 * Sigma + 0.7 * Xc @ Xc.transpose(-1, -2) / (n_samples - 1)
+        assert_close(P, expected)
+
+    def test_assume_centered_true(self, device, dtype, generator):
+        """assume_centered=True: P = alpha Sigma + (1 - alpha) (1/n) X X^T,
+        as the former EuclideanMixing; the argument of covariance() overrides it."""
+        from yetanotherspdnet.functions.rawandcov_linalg import EuclideanMixing
+
+        X, Sigma = _raw_and_cov((4,), 10, 30, device, dtype, generator)
+        X = X + 3.0
+        layer = nn_rawandcov.MixingTwoStream(alpha=0.3, assume_centered=True)
+        P, _ = layer(Sigma, X)
+        assert_close(P, EuclideanMixing.apply(Sigma, X, 0.3)[0])
+        assert_close(
+            layer.covariance(X, assume_centered=False),
+            nn_rawandcov.MixingTwoStream(alpha=0.3).covariance(X),
+        )
+
+    @pytest.mark.parametrize("estimator", ["scm", "ledoit_wolf"])
+    def test_gradients_match_autograd(self, estimator, device, dtype, generator):
+        """The backward of the estimators matches plain autograd."""
+        X, Sigma = _raw_and_cov((3,), 8, 20, device, dtype, generator)
+        X = X + 2.0
+        layer = nn_rawandcov.MixingTwoStream(alpha=0.4, estimator=estimator)
+
+        def reference(S, Z):
+            Zc = Z - Z.mean(dim=-1, keepdim=True)
+            n, p = Z.shape[-1] - 1, Z.shape[-2]
+            C = Zc @ Zc.transpose(-1, -2) / n
+            if estimator == "ledoit_wolf":
+                nu = torch.diagonal(C, dim1=-2, dim2=-1).sum(-1) / p
+                T = nu[..., None, None] * torch.eye(p, device=device, dtype=dtype)
+                kappa = ((Zc**2).sum(-2) ** 2).sum(-1) / n**2 - (C**2).sum((-2, -1)) / n
+                tau = ((C - T) ** 2).sum((-2, -1))
+                a = torch.clamp(kappa / tau, 0, 1)[..., None, None]
+                C = (1 - a) * C + a * T
+            return 0.4 * S + 0.6 * C, Z
+
+        grads = []
+        for f in (layer, reference):
+            S = Sigma.clone().requires_grad_(True)
+            Z = X.clone().requires_grad_(True)
+            P, Y = f(S, Z)
+            (torch.sin(P).sum() + torch.cos(Y).sum()).backward()
+            grads.append((P.detach(), S.grad, Z.grad))
+        for got, expected in zip(grads[0], grads[1], strict=True):
+            assert_close(got, expected)
+
+    def test_ledoit_wolf(self, device, dtype, generator):
+        """estimator="ledoit_wolf": SPD even when n < p, shrunk towards nu I."""
+        n_features, n_samples = 10, 6  # fewer samples than features
+        X, _ = _raw_and_cov((4,), n_features, 30, device, dtype, generator)
+        X = X[..., :n_samples]
+        Sigma = torch.eye(n_features, device=device, dtype=dtype).expand(4, -1, -1)
+        scm = nn_rawandcov.MixingTwoStream(alpha=0.5, estimator="scm").covariance(X)
+        lw = nn_rawandcov.MixingTwoStream(
+            alpha=0.5, estimator="ledoit_wolf"
+        ).covariance(X)
+        # the recentered SCM has rank n - 1 < p; Ledoit-Wolf is SPD
+        assert torch.linalg.matrix_rank(scm).max() <= n_samples - 1
+        assert is_spd(lw)
+        # same trace (the target nu I keeps it), better conditioned
+        assert_close(
+            torch.diagonal(lw, dim1=-2, dim2=-1).sum(-1),
+            torch.diagonal(scm, dim1=-2, dim2=-1).sum(-1),
+        )
+        P, Y = nn_rawandcov.MixingTwoStream(alpha=0.5, estimator="ledoit_wolf")(
+            Sigma, X
+        )
+        assert is_spd(P)
+        assert_close(Y, X)
+
+    def test_ledoit_wolf_backward(self, device, dtype, generator):
+        """Gradients flow to both streams through the Ledoit-Wolf estimator."""
+        X, Sigma = _raw_and_cov((3,), 8, 20, device, dtype, generator)
+        Sigma.requires_grad_(True)
+        X.requires_grad_(True)
+        layer = nn_rawandcov.MixingTwoStream(alpha=0.3, estimator="ledoit_wolf")
+        P, Y = layer(Sigma, X)
+        (torch.norm(P) + torch.norm(Y)).backward()
+        assert torch.isfinite(Sigma.grad).all() and torch.isfinite(X.grad).all()
+
     def test_restores_link_after_reeig(self, device, dtype, generator):
         """After ReEig, the Mixing brings P closer to the covariance of Y."""
         n_features, n_samples = 10, 30

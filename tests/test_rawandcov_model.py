@@ -248,7 +248,7 @@ class TestRawAndCovSPDnet:
     @pytest.mark.parametrize("hidden_layers", [[5], [6, 4]])
     def test_logeig_mixing_output(self, hidden_layers, device, dtype, generator):
         """The classifier only sees coord(log M), with
-        M = alpha Sigma + (1 - alpha) (1/n) X X^T"""
+        M = alpha Sigma + (1 - alpha) Xc Xc^T / (n - 1), Xc = X recentered"""
         model = make_model(
             device,
             dtype,
@@ -267,7 +267,8 @@ class TestRawAndCovSPDnet:
         sigma, raw = X @ X.transpose(-1, -2) / 20, X
         for layer in list(model.rawandcov_spdnet_layers)[:-2]:
             sigma, raw = layer(sigma, raw)
-        M = 0.3 * sigma + 0.7 * raw @ raw.transpose(-1, -2) / 20
+        raw_c = raw - raw.mean(dim=-1, keepdim=True)
+        M = 0.3 * sigma + 0.7 * raw_c @ raw_c.transpose(-1, -2) / 19
         eigvals, eigvecs = torch.linalg.eigh(M)
         log_m = eigvecs @ torch.diag_embed(torch.log(eigvals)) @ eigvecs.mT
         assert_close(
@@ -409,3 +410,64 @@ class TestRawAndCovSPDnet:
         """Invalid options raise an AssertionError"""
         with pytest.raises(AssertionError):
             make_model(device, dtype, generator, **kwargs)
+
+
+@pytest.mark.parametrize("estimator", ["scm", "ledoit_wolf"])
+def test_mixing_estimator(estimator, device, dtype, generator):
+    """mixing_estimator reaches every Mixing layer, and the model trains."""
+    model = rawandcov_SPDnet(
+        input_dim=10,
+        hidden_layers_size=[8, 6],
+        output_dim=3,
+        n_samples=20,
+        mixing="all",
+        logeig_type="mixing",
+        mixing_estimator=estimator,
+        device=device,
+        dtype=dtype,
+        generator=generator,
+    )
+    mixings = [
+        layer
+        for layer in model.rawandcov_spdnet_layers
+        if isinstance(layer, MixingTwoStream)
+    ]
+    assert len(mixings) == 2
+    assert all(layer.estimator == estimator for layer in mixings)
+    assert all(layer.assume_centered is False for layer in mixings)
+    assert f"mixing_estimator='{estimator}'" in repr(model)
+    X = torch.randn(4, 10, 20, device=device, dtype=dtype, generator=generator)
+    out = model(X)
+    assert out.shape == (4, 3)
+    out.sum().backward()
+
+
+def test_invalid_mixing_estimator():
+    with pytest.raises(AssertionError):
+        rawandcov_SPDnet(
+            input_dim=10,
+            hidden_layers_size=[8],
+            output_dim=3,
+            n_samples=20,
+            mixing_estimator="oas",
+        )
+
+
+def test_mixing_assume_centered_reaches_every_layer(device, dtype, generator):
+    model = rawandcov_SPDnet(
+        input_dim=10,
+        hidden_layers_size=[8, 6],
+        output_dim=3,
+        n_samples=20,
+        mixing="all",
+        mixing_assume_centered=True,
+        device=device,
+        dtype=dtype,
+        generator=generator,
+    )
+    mixings = [
+        layer
+        for layer in model.rawandcov_spdnet_layers
+        if isinstance(layer, MixingTwoStream)
+    ]
+    assert mixings and all(layer.assume_centered is True for layer in mixings)

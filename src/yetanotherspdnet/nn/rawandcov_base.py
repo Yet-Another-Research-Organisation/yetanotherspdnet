@@ -4,12 +4,12 @@ import torch
 from torch import nn
 from torch.nn.utils import parametrizations
 
+from ..functions.covariance import LedoitWolfCovariance, SampleCovariance
 from ..functions.rawandcov_linalg import (
     CongruenceAndProjection,
     CoordinatesAndVec,
     EighReLuAndProjection,
     EighReLuAndWhitening,
-    EuclideanMixing,
     LogmAndWhitening,
     LogmTwoStream,
 )
@@ -382,13 +382,32 @@ class MixingTwoStream(nn.Module):
     :math:`(\Sigma, X) \mapsto (P, Y)` with
 
     .. math::
-        P = \alpha\,\Sigma + (1-\alpha)\,\tfrac{1}{n} X X^\top, \qquad Y = X.
+        P = \alpha\,\Sigma + (1-\alpha)\,C(X), \qquad Y = X,
+
+    where :math:`C(X)` is a covariance estimate of the raw data
+    (yetanotherspdnet.functions.covariance). With assume_centered=False
+    (default), it is computed on the recentered data
+    :math:`X_c = X - \bar{x} 1^\top`; with assume_centered=True, on X as it is:
+
+    - "scm": sample covariance matrix, :math:`\tfrac{1}{n-1} X_c X_c^\top`
+      or :math:`\tfrac{1}{n} X X^\top` (SampleCovariance);
+    - "ledoit_wolf": Ledoit-Wolf shrinkage of this sample covariance towards
+      :math:`\nu I`, :math:`\nu` = mean of its eigenvalues
+      (LedoitWolfCovariance), better conditioned when n is small compared to p.
 
     It restores the link between both streams after a layer that partially breaks it.
     The mixing weight :math:`\alpha` is fixed: the layer has no learnable parameter.
     """
 
-    def __init__(self, alpha: float = 0.5, dim: int | None = None) -> None:
+    _ESTIMATORS = ("scm", "ledoit_wolf")
+
+    def __init__(
+        self,
+        alpha: float = 0.5,
+        dim: int | None = None,
+        estimator: str = "scm",
+        assume_centered: bool = False,
+    ) -> None:
         """
         Build a two-stream Mixing layer.
 
@@ -401,11 +420,54 @@ class MixingTwoStream(nn.Module):
         dim : int, optional
             Dimension of SPD matrices. Default is None.
             Used for logging purposes.
+
+        estimator : str, optional
+            Covariance estimator of the raw data: "scm" (sample covariance
+            matrix) or "ledoit_wolf". Default is "scm"
+
+        assume_centered : bool, optional
+            Passed to the estimator. False: the mean of each feature over the
+            samples is removed and the sum is divided by n - 1. True: the raw
+            data are used as they are, divided by n (C = (1/n) X X^T for "scm").
+            Default is False
         """
         super().__init__()
         assert 0 < alpha <= 1, "alpha must be in (0, 1]"
+        assert (
+            estimator in self._ESTIMATORS
+        ), f"estimator must be one of {self._ESTIMATORS}, got {estimator}"
         self.alpha = alpha
         self.dim = dim
+        self.estimator = estimator
+        self.assume_centered = assume_centered
+
+    def covariance(
+        self, data_raw: torch.Tensor, assume_centered: bool | None = None
+    ) -> torch.Tensor:
+        """
+        Covariance estimate of the raw data
+
+        Parameters
+        ----------
+        data_raw : torch.Tensor of shape (..., n_features, n_samples)
+            Batch of raw data
+
+        assume_centered : bool, optional
+            Overrides the value given to the layer. Default is None (the
+            layer's value)
+
+        Returns
+        -------
+        torch.Tensor of shape (..., n_features, n_features)
+            Batch of covariance matrices
+        """
+        if assume_centered is None:
+            assume_centered = self.assume_centered
+        # the estimators of functions.covariance take (..., n_samples, n_features)
+        data = data_raw.transpose(-1, -2)
+        if self.estimator == "ledoit_wolf":
+            return LedoitWolfCovariance.apply(data, assume_centered)
+        return SampleCovariance.apply(data, assume_centered)
 
     def forward(
         self, data_cov: torch.Tensor, data_raw: torch.Tensor
@@ -429,7 +491,8 @@ class MixingTwoStream(nn.Module):
         data_raw_transformed : torch.Tensor of shape (..., n_features, n_samples)
             Batch of raw data (unchanged)
         """
-        return EuclideanMixing.apply(data_cov, data_raw, self.alpha)
+        mixed = self.alpha * data_cov + (1 - self.alpha) * self.covariance(data_raw)
+        return mixed, data_raw
 
     def __repr__(self) -> str:
         """
@@ -440,4 +503,7 @@ class MixingTwoStream(nn.Module):
         str
             Representation of the layer
         """
-        return f"MixingTwoStream(alpha={self.alpha}, dim={self.dim})"
+        return (
+            f"MixingTwoStream(alpha={self.alpha}, dim={self.dim}, "
+            f"estimator='{self.estimator}', assume_centered={self.assume_centered})"
+        )
