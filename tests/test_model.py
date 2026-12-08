@@ -5,7 +5,7 @@ from torch.testing import assert_close
 
 # from utils import is_symmetric
 from yetanotherspdnet.model import SPDnet
-from yetanotherspdnet.nn.base import BiMap, LogEig, ReEig, Vec, Vech
+from yetanotherspdnet.nn.base import BiMap, Coord, LogEig, ReEig, Vec, Vech
 from yetanotherspdnet.nn.batchnorm import (
     BatchNormSPDMean,
     BatchNormSPDMeanScalarVariance,
@@ -91,7 +91,7 @@ class TestSPDnet:
         assert output.dtype == dtype
         assert output.device.type == device.type
 
-    @pytest.mark.parametrize("vec_type", ["vec", "vech"])
+    @pytest.mark.parametrize("vec_type", ["vec", "vech", "coord"])
     def test_vec_type(self, vec_type, device, dtype, generator):
         """Test different vectorization types"""
         model = SPDnet(
@@ -110,6 +110,9 @@ class TestSPDnet:
             assert model.linear.in_features == 5**2
         elif vec_type == "vech":
             assert isinstance(model.vectorization, Vech)
+            assert model.linear.in_features == 5 * 6 // 2
+        elif vec_type == "coord":
+            assert isinstance(model.vectorization, Coord)
             assert model.linear.in_features == 5 * 6 // 2
 
         # Test forward pass works
@@ -223,7 +226,7 @@ class TestSPDnet:
         expected_layers = len(hidden_layers) * 3 + 1
         assert len(model.spdnet_layers) == expected_layers
 
-    @pytest.mark.parametrize("vec_type", ["vec", "vech"])
+    @pytest.mark.parametrize("vec_type", ["vec", "vech", "coord"])
     @pytest.mark.parametrize("batchnorm_type", ["mean_only", "mean_var_scalar"])
     def test_backward_pass(self, vec_type, batchnorm_type, device, dtype, generator):
         """Test that gradients flow through the network"""
@@ -630,23 +633,23 @@ class TestSPDnet:
         # Check all BiMap weights and BatchNorm Covbias (and stdScalarbias) have gradients
         for i, layer in enumerate(model.spdnet_layers):
             if isinstance(layer, BiMap):
-                assert layer.parametrizations.weight.original.grad is not None, (
-                    f"BiMap layer {i} has no gradient"
-                )
-                assert layer.parametrizations.weight.original.grad.abs().sum() > 0, (
-                    f"BiMap layer {i} has zero gradient"
-                )
+                assert (
+                    layer.parametrizations.weight.original.grad is not None
+                ), f"BiMap layer {i} has no gradient"
+                assert (
+                    layer.parametrizations.weight.original.grad.abs().sum() > 0
+                ), f"BiMap layer {i} has zero gradient"
             elif isinstance(layer, (BatchNormSPDMean, BatchNormSPDMeanScalarVariance)):
-                assert layer.parametrizations.Covbias.original.grad is not None, (
-                    f"BatchNormSPDMean layer {i} Covbias has no gradient"
-                )
-                assert layer.parametrizations.Covbias.original.grad.abs().sum() > 0, (
-                    f"BatchNormSPDMean layer {i} Covbias has zero gradient"
-                )
+                assert (
+                    layer.parametrizations.Covbias.original.grad is not None
+                ), f"BatchNormSPDMean layer {i} Covbias has no gradient"
+                assert (
+                    layer.parametrizations.Covbias.original.grad.abs().sum() > 0
+                ), f"BatchNormSPDMean layer {i} Covbias has zero gradient"
             elif isinstance(layer, BatchNormSPDMeanScalarVariance):
-                assert layer.parametrizations.stdScalarbias.original.grad is not None, (
-                    f"BatchNormSPDMeanScalarVariance layer {i} stdScalarbias has no gradient"
-                )
+                assert (
+                    layer.parametrizations.stdScalarbias.original.grad is not None
+                ), f"BatchNormSPDMeanScalarVariance layer {i} stdScalarbias has no gradient"
                 assert (
                     layer.parametrizations.stdScalarbias.original.grad.abs().sum() > 0
                 ), f"BatchNormSPDMeanScalarVariance layer {i} has zero gradient"
@@ -664,3 +667,23 @@ class TestSPDnet:
                 dtype=dtype,
                 generator=generator,
             )
+
+
+def test_coord_layer(device, dtype, generator):
+    """Coord: upper triangle with sqrt(2) off the diagonal, so that the
+    Euclidean norm of the coordinates is the Frobenius norm, and the same
+    vectorization as the two-stream model (sym_matrix_to_coordinates)."""
+    from yetanotherspdnet.functions.spd_linalg import sym_matrix_to_coordinates
+
+    S = random_SPD(6, 4, device=device, dtype=dtype, generator=generator)
+    S.requires_grad_(True)
+    coord = Coord()(S)
+    assert coord.shape == (4, 6 * 7 // 2)
+    torch.testing.assert_close(coord, sym_matrix_to_coordinates(S))
+    torch.testing.assert_close(
+        torch.linalg.vector_norm(coord, dim=-1),
+        torch.linalg.matrix_norm(S.detach()),
+    )
+    coord.sum().backward()
+    torch.testing.assert_close(S.grad, S.grad.transpose(-1, -2))
+    assert repr(Coord()) == "Coord()"

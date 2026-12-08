@@ -9,6 +9,7 @@ from ..functions.spd_linalg import (
     CongruenceFullRank,
     EighReLu,
     LogmSPD,
+    SymMatrixToCoordinates,
     VecBatch,
     VechBatch,
 )
@@ -74,9 +75,9 @@ class BiMap(nn.Module):
         self.n_in = n_in
         self.n_out = n_out
         self.parametrized = parametrized
-        assert parametrization_mode in ["static", "dynamic"], (
-            f"expected parametrization_mode in ['static', 'dynamic'], got {parametrization_mode}"
-        )
+        assert (
+            parametrization_mode in ["static", "dynamic"]
+        ), f"expected parametrization_mode in ['static', 'dynamic'], got {parametrization_mode}"
         self.parametrization_mode = parametrization_mode
         self.parametrization_options = parametrization_options
         self.n_steps_ref_update = n_steps_ref_update
@@ -388,3 +389,51 @@ class Vech(nn.Module):
             Batch of vech matrices
         """
         return VechBatch.apply(data)
+
+
+class Coord(nn.Module):
+    def __init__(self) -> None:
+        """
+        Euclidean orthonormal coordinates of a batch of symmetric matrices,
+        according to the last two dimensions: the upper triangle, with the
+        off-diagonal entries multiplied by sqrt(2), so that the Euclidean
+        norm of the coordinates is the Frobenius norm of the matrix
+        """
+        super().__init__()
+
+    def forward(self, data: torch.Tensor) -> torch.Tensor:
+        """
+        Forward pass of the Coord layer
+
+        Parameters
+        ----------
+        data : torch.Tensor of shape (..., n_features, n_features)
+            Batch of symmetric matrices
+
+        Returns
+        -------
+        data_coord: torch.Tensor of shape (..., n_features*(n_features+1)//2)
+            Batch of coordinates
+        """
+        return SymMatrixToCoordinates.apply(data)
+
+    def __repr__(self) -> str:
+        """
+        Representation of the layer
+
+        Returns
+        -------
+        str
+            Representation of the layer
+        """
+        return "Coord()"
+
+    def __str__(self) -> str:
+        """String representation of the layer
+
+        Returns
+        -------
+        str
+            String representation of the layer
+        """
+        return self.__repr__()

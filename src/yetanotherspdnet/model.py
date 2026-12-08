@@ -3,7 +3,7 @@ import zlib
 import torch
 from torch import nn
 
-from yetanotherspdnet.nn.base import BiMap, LogEig, ReEig, Vec, Vech
+from yetanotherspdnet.nn.base import BiMap, Coord, LogEig, ReEig, Vec, Vech
 from yetanotherspdnet.nn.batchnorm import (
     BatchNormSPDMean,
     BatchNormSPDMeanScalarVariance,
@@ -141,9 +141,12 @@ class SPDnet(nn.Module):
             Default is 100
 
         vec_type : str, optional
-            Whether to use Vec or Vech module.
+            Vectorization before the final linear layer.
             Default is "vec".
-            Choices are: "vec", "vech"
+            Choices are: "vec" (Vec, the whole matrix, n^2 entries),
+            "vech" (Vech, upper triangle, n(n+1)/2 entries) and
+            "coord" (Coord, Euclidean orthonormal coordinates: upper triangle
+            with the off-diagonal entries multiplied by sqrt(2), n(n+1)/2 entries)
 
         use_logeig : bool, optional
             Whether to apply LogEig layer before vectorization.
@@ -173,12 +176,13 @@ class SPDnet(nn.Module):
 
         self.batchnorm = batchnorm
         self.batchnorm_type = batchnorm_type
-        assert self.batchnorm_type in [
-            "mean_only",
-            "mean_var_scalar",
-        ], (
-            f"expected formula in ['mean_only', 'mean_var_scalar'], got {self.batchnorm_type}"
-        )
+        assert (
+            self.batchnorm_type
+            in [
+                "mean_only",
+                "mean_var_scalar",
+            ]
+        ), f"expected formula in ['mean_only', 'mean_var_scalar'], got {self.batchnorm_type}"
         self.batchnorm_mean_type = batchnorm_mean_type
         self.batchnorm_mean_options = batchnorm_mean_options
         self.batchnorm_momentum = batchnorm_momentum
@@ -195,7 +199,8 @@ class SPDnet(nn.Module):
         assert self.vec_type in [
             "vec",
             "vech",
-        ], f"vec_type must be 'vec' or 'vech', got {self.vec_type}"
+            "coord",
+        ], f"vec_type must be 'vec', 'vech' or 'coord', got {self.vec_type}"
 
         self.use_logeig = use_logeig
         self.device = device
@@ -339,6 +344,14 @@ class SPDnet(nn.Module):
             )
         elif self.vec_type == "vech":
             self.vectorization = Vech()  # Vech always uses manual gradient
+            self.linear = nn.Linear(
+                self.hidden_layers_size[-1] * (self.hidden_layers_size[-1] + 1) // 2,
+                self.output_dim,
+                dtype=self.dtype,
+                device=self.device,
+            )
+        elif self.vec_type == "coord":
+            self.vectorization = Coord()
             self.linear = nn.Linear(
                 self.hidden_layers_size[-1] * (self.hidden_layers_size[-1] + 1) // 2,
                 self.output_dim,
