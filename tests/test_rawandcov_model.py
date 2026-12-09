@@ -11,7 +11,7 @@ from yetanotherspdnet.nn.rawandcov_base import (
     ReEigTwoStream,
     VecTwoStream,
 )
-from yetanotherspdnet.rawandcov_model import VecLogOnly, rawandcov_SPDnet
+from yetanotherspdnet.rawandcov_model import KronHead, VecLogOnly, rawandcov_SPDnet
 
 
 @pytest.fixture(scope="module")
@@ -471,3 +471,94 @@ def test_mixing_assume_centered_reaches_every_layer(device, dtype, generator):
         if isinstance(layer, MixingTwoStream)
     ]
     assert mixings and all(layer.assume_centered is True for layer in mixings)
+
+
+class TestKronHead:
+    """Kronecker head on the raw stream (kron_head=True)"""
+
+    def test_kron_head_alone(self, dtype, generator):
+        """logit_c = u_c^T W b_c + bias_c, u_c = A^T mix_c, i.e. a linear layer
+        on vec(W) with weights B^T kron A, mixed per class"""
+        head = KronHead(5, 12, 3, k1=2, dtype=dtype, generator=generator)
+        W = random_raw(4, 5, 12, dtype, generator)
+        out = head(W)
+        assert out.shape == (4, 3)
+        u = head.A.T @ head.mix
+        assert_close(out, torch.einsum("pc,bpn,nc->bc", u, W, head.B) + head.bias)
+        with torch.no_grad():
+            Z = head.A @ W[0] @ head.B
+            K = torch.kron(head.B.T.contiguous(), head.A)
+            assert_close(Z.T.reshape(-1), K @ W[0].T.reshape(-1))
+
+    def test_default_has_no_head(self, device, dtype, generator):
+        """kron_head=False: one output, Linear on [coord(log); vec(W)]"""
+        model = make_model(device, dtype, generator, logeig_type="whitened")
+        assert not hasattr(model, "kron")
+        out = model(random_raw(5, 8, 20, dtype, generator))
+        assert torch.is_tensor(out) and out.shape == (5, 3)
+
+    @pytest.mark.parametrize("logeig_type", ["raw", "whitened"])
+    @pytest.mark.parametrize("hidden_layers", [[4], [6, 4]])
+    def test_kron_head_forward(
+        self, logeig_type, hidden_layers, device, dtype, generator
+    ):
+        """Two logits: SPD stream (coord(log) + Linear) and raw stream (head
+        applied to the raw output of the LogEig: V or Sigma^{-1/2} V)"""
+        model = make_model(
+            device,
+            dtype,
+            generator,
+            hidden_layers_size=hidden_layers,
+            logeig_type=logeig_type,
+            kron_head=True,
+            kron_k1=3,
+        )
+        n_last = hidden_layers[-1]
+        assert isinstance(model.vectorization, VecLogOnly)
+        assert model.linear.in_features == n_last * (n_last + 1) // 2
+        X = random_raw(5, 8, 20, dtype, generator)
+        logits_spd, logits_raw = model(X)
+        assert logits_spd.shape == logits_raw.shape == (5, 3)
+        log_sigma, raw = model.get_last_tensor(X)
+        assert_close(logits_spd, model.linear(sym_matrix_to_coordinates(log_sigma)))
+        assert_close(logits_raw, model.kron(raw))
+
+    @pytest.mark.parametrize("logeig_type", ["raw", "whitened"])
+    def test_kron_head_backward(self, logeig_type, device, dtype, generator):
+        """Both losses reach every parameter (BiMap, Linear, head) and X"""
+        model = make_model(
+            device, dtype, generator, logeig_type=logeig_type, kron_head=True
+        )
+        X = random_raw(6, 8, 20, dtype, generator).requires_grad_(True)
+        target = torch.randint(0, 3, (6,), generator=generator)
+        logits_spd, logits_raw = model(X)
+        ce = torch.nn.functional.cross_entropy
+        (ce(logits_spd, target) + ce(logits_raw, target)).backward()
+        for name, param in model.named_parameters():
+            assert param.grad is not None, name
+            assert torch.isfinite(param.grad).all(), name
+            assert param.grad.abs().sum() > 0, name
+        assert torch.isfinite(X.grad).all() and X.grad.abs().sum() > 0
+
+    def test_kron_head_reproducible_and_repr(self, device, dtype):
+        models = [
+            make_model(device, dtype, torch.Generator().manual_seed(0), kron_head=True)
+            for _ in range(2)
+        ]
+        assert_close(models[0].kron.B, models[1].kron.B)
+        assert "kron_head=True" in repr(models[0])
+        assert "KronHead(" in models[0].layers_str()
+        plain = make_model(device, dtype, torch.Generator().manual_seed(0))
+        assert models[0].get_model_hash() != plain.get_model_hash()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"kron_head": True, "logeig_type": "mixing"},
+            {"kron_head": True, "softmax": True},
+            {"kron_head": True, "kron_k1": 0},
+        ],
+    )
+    def test_kron_head_invalid(self, kwargs, device, dtype, generator):
+        with pytest.raises(AssertionError):
+            make_model(device, dtype, generator, **kwargs)
