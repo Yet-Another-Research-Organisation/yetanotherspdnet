@@ -142,6 +142,7 @@ class BatchNormSPDBase(ABC, nn.Module):
         mean_type: str = "affine_invariant",
         mean_options: dict | None = None,
         momentum: float = 0.01,
+        mean_norm_only: bool = False,
         norm_strategy: str = "classical",
         minibatch_mode: str = "constant",
         minibatch_momentum: float = 0.01,
@@ -186,6 +187,12 @@ class BatchNormSPDBase(ABC, nn.Module):
         momentum : float, optional
             Momentum for running mean update.
             Default is 0.01
+
+        mean_norm_only : bool, optional
+            Whether to fix the SPD mean bias to the identity instead of learning
+            it: the batch is then only centred on its mean (the bias is a
+            buffer, not a parameter).
+            Default is False
 
         norm_strategy : str, optional
             Strategy for normalization.
@@ -245,6 +252,7 @@ class BatchNormSPDBase(ABC, nn.Module):
         self.geometry = get_geometry(mean_type)
         self.mean_options = mean_options
         self.momentum = momentum
+        self.mean_norm_only = mean_norm_only
         self.norm_strategy = norm_strategy
         if self.norm_strategy not in ("classical", "minibatch"):
             raise ValueError(
@@ -573,6 +581,7 @@ class BatchNormSPDBase(ABC, nn.Module):
             f"  mean_type={self.mean_type},\n"
             f"  mean_options={self.mean_options},\n"
             f"  momentum={self.momentum},\n"
+            f"  mean_norm_only={self.mean_norm_only},\n"
             f"  norm_strategy={self.norm_strategy},\n"
             f"  minibatch_mode={self.minibatch_mode},\n"
             f"  minibatch_momentum={self.minibatch_momentum},\n"
@@ -604,7 +613,8 @@ class BatchNormSPDMean(BatchNormSPDBase):
 
     In training mode each batch is centred on its SPD mean :math:`\bar X`
     (computed in the geometry selected by ``mean_type``) and re-biased by a
-    learnable SPD matrix :math:`G`; in evaluation mode the running mean replaces
+    learnable SPD matrix :math:`G` (fixed to the identity with
+    ``mean_norm_only=True``); in evaluation mode the running mean replaces
     the batch mean. A batch holding a single matrix has no batch statistics and
     is normalized with the running mean, which is then left unchanged.
 
@@ -621,6 +631,7 @@ class BatchNormSPDMean(BatchNormSPDBase):
         mean_type: str = "affine_invariant",
         mean_options: dict | None = None,
         momentum: float = 0.01,
+        mean_norm_only: bool = False,
         norm_and_bias_mode: str = "whitening",
         norm_strategy: str = "classical",
         minibatch_mode: str = "constant",
@@ -669,6 +680,12 @@ class BatchNormSPDMean(BatchNormSPDBase):
         momentum : float, optional
             Momentum for running mean update.
             Default is 0.01
+
+        mean_norm_only : bool, optional
+            Whether to fix the SPD mean bias to the identity instead of learning
+            it: the batch is then only centred on its mean (the bias is a
+            buffer, not a parameter).
+            Default is False
 
         norm_and_bias_mode : str, optional
             How normalization and bias is applied. Default is "whitening"
@@ -746,6 +763,7 @@ class BatchNormSPDMean(BatchNormSPDBase):
             mean_type,
             mean_options,
             momentum,
+            mean_norm_only,
             norm_strategy,
             minibatch_mode,
             minibatch_momentum,
@@ -761,6 +779,14 @@ class BatchNormSPDMean(BatchNormSPDBase):
 
     def _init_bias_parameters(self) -> None:
         """Initialize bias parameters and their parametrization."""
+        if self.mean_norm_only:
+            # fixed bias: no parameter, so no reference point to move
+            self.is_dynamic = False
+            self.register_buffer(
+                "Covbias",
+                torch.eye(self.n_features, dtype=self.dtype, device=self.device),
+            )
+            return
         self.Covbias = torch.nn.Parameter(
             torch.eye(self.n_features, dtype=self.dtype, device=self.device)
         )
@@ -951,6 +977,7 @@ class BatchNormSPDMean(BatchNormSPDBase):
             f"  mean_type={self.mean_type},\n"
             f"  mean_options={self.mean_options},\n"
             f"  momentum={self.momentum},\n"
+            f"  mean_norm_only={self.mean_norm_only},\n"
             f"  norm_and_bias_mode={self.norm_and_bias_mode},\n"
             f"  norm_strategy={self.norm_strategy},\n"
             f"  minibatch_mode={self.minibatch_mode},\n"
@@ -1011,6 +1038,7 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
         mean_type: str = "affine_invariant",
         mean_options: dict | None = None,
         momentum: float = 0.01,
+        mean_norm_only: bool = False,
         norm_strategy: str = "classical",
         minibatch_mode: str = "constant",
         minibatch_momentum: float = 0.01,
@@ -1061,6 +1089,16 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
         momentum : float, optional
             Momentum for running mean update.
             Default is 0.01
+
+        mean_norm_only : bool, optional
+            Whether to fix the SPD mean bias instead of learning it: the batch is
+            then only centred on its mean, the scalar variance is still
+            normalized and biased by the learnable :math:`s`. For
+            mean_type="bures_wasserstein" the fixed bias is :math:`G = I`, or
+            :math:`G = c^{1/\theta} I` with bw_init_metric="trace_scale" (set
+            from the first training batch, :math:`\hat G = I`); the metric
+            :math:`M` is still learned.
+            Default is False
 
         norm_strategy : str, optional
             Strategy for normalization.
@@ -1157,7 +1195,7 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
         ----------
         Covbias : torch.Tensor of shape (n_features, n_features)
             Learnable SPD bias (not created for mean_type="bures_wasserstein",
-            which uses bw_G).
+            which uses bw_G); fixed identity buffer if mean_norm_only.
         stdScalarbias : torch.Tensor
             Learnable positive scalar scale :math:`s`.
         running_mean : torch.Tensor of shape (n_features, n_features)
@@ -1172,7 +1210,8 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
         bw_M, bw_G : torch.Tensor of shape (n_features, n_features)
             GBWBN only: learnable SPD pre-transform :math:`M` and bias
             :math:`G`, applied in the transformed space as
-            :math:`\hat G = M^{-1/2} G^\theta M^{-1/2}`.
+            :math:`\hat G = M^{-1/2} G^\theta M^{-1/2}`. With
+            mean_norm_only, bw_G is a fixed buffer.
         bw_theta : float
             GBWBN only: power of the pre-transform :math:`X \mapsto X^\theta`.
         """
@@ -1181,6 +1220,7 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
             mean_type=mean_type,
             mean_options=mean_options,
             momentum=momentum,
+            mean_norm_only=mean_norm_only,
             norm_strategy=norm_strategy,
             minibatch_mode=minibatch_mode,
             minibatch_momentum=minibatch_momentum,
@@ -1225,6 +1265,10 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
             ] = {}
             for name in ("bw_M", "bw_G"):
                 eye = torch.eye(n_features, dtype=self.dtype, device=self.device)
+                if name == "bw_G" and self.mean_norm_only:
+                    # fixed bias (moved only by the trace_scale initialization)
+                    self.register_buffer("bw_G", eye)
+                    continue
                 setattr(self, name, torch.nn.Parameter(eye))
                 spd_parametrization: SPDParametrization | SPDAdaptiveParametrization
                 if self.is_dynamic:
@@ -1417,7 +1461,7 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
         ):
             return
         with torch.no_grad():
-            for name in ("bw_M", "bw_G"):
+            for name in self.bw_parametrizations:
                 self._move_reference_point(name, getattr(self, name))
             self.current_ref_step = 0
 
@@ -1450,8 +1494,13 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
 
         Dynamic: the reference point becomes *value* and the tangent vector is
         reset to zero. Static: the unconstrained tensor is set to the inverse
-        of the parametrization at *value*.
+        of the parametrization at *value*. Fixed bias (``mean_norm_only``): the
+        buffer is set to *value*.
         """
+        if name not in self.bw_parametrizations:
+            with torch.no_grad():
+                getattr(self, name).copy_(value)
+            return
         parametrization = self.bw_parametrizations[name]
         with torch.no_grad():
             if isinstance(parametrization, SPDAdaptiveParametrization):
@@ -1513,8 +1562,7 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
     def _upgrade_bw_state_dict_v1(self, state_dict: dict, prefix: str) -> None:
         """Convert a version-1 GBWBN state dict in place (see ``_load_from_state_dict``)."""
         eye = torch.eye(self.n_features, dtype=self.dtype, device=self.device)
-        for name in ("bw_M", "bw_G"):
-            parametrization = self.bw_parametrizations[name]
+        for name, parametrization in self.bw_parametrizations.items():
             if isinstance(parametrization, SPDAdaptiveParametrization):
                 for buffer in (
                     "reference_point",
@@ -1728,6 +1776,7 @@ class BatchNormSPDMeanScalarVariance(BatchNormSPDMean):
             f"  mean_type={self.mean_type},\n"
             f"  mean_options={self.mean_options},\n"
             f"  momentum={self.momentum},\n"
+            f"  mean_norm_only={self.mean_norm_only},\n"
             f"  norm_strategy={self.norm_strategy},\n"
             f"  minibatch_mode={self.minibatch_mode},\n"
             f"  minibatch_momentum={self.minibatch_momentum},\n"
