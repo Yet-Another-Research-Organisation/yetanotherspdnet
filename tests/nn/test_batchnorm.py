@@ -2695,3 +2695,97 @@ class TestGBWBNNumerics:
         assert torch.isfinite(out).all() and torch.isfinite(data.grad).all()
         layer.eval()
         assert torch.isfinite(layer(data)).all()
+
+
+class TestMeanNormOnly:
+    """mean_norm_only=True fixes the SPD mean bias (a buffer, not a parameter)."""
+
+    @staticmethod
+    def _train(layer, generator, steps=3):
+        optimizer = torch.optim.SGD(layer.parameters(), lr=0.05)
+        layer.register_optimizer_hook(optimizer)
+        for _ in range(steps):
+            data = random_SPD(4, 8, cond=10, dtype=torch.float64, generator=generator)
+            optimizer.zero_grad()
+            layer(data).diagonal(dim1=-2, dim2=-1).pow(2).sum().backward()
+            optimizer.step()
+
+    @pytest.mark.parametrize(
+        "cls, options",
+        [
+            (batchnorm.BatchNormSPDMean, {"norm_and_bias_mode": "whitening"}),
+            (
+                batchnorm.BatchNormSPDMean,
+                {"norm_and_bias_mode": "parallel_transport", "use_autograd": False},
+            ),
+            (batchnorm.BatchNormSPDMeanScalarVariance, {}),
+        ],
+    )
+    @pytest.mark.parametrize("mode", ["static", "dynamic"])
+    def test_covbias_fixed(self, cls, options, mode, generator):
+        eye = torch.eye(4, dtype=torch.float64)
+        layer = cls(4, mean_norm_only=True, parametrization_mode=mode, **options)
+        names = dict(layer.named_parameters())
+        assert not any("Covbias" in name for name in names)
+        assert ("parametrizations.stdScalarbias.original" in names) == (
+            cls is batchnorm.BatchNormSPDMeanScalarVariance
+        )
+        assert "Covbias" in layer.state_dict()
+        assert not layer.is_dynamic
+        # same output as the learnable bias at its initial value I
+        reference = cls(4, **options)
+        data = random_SPD(4, 8, cond=10, dtype=torch.float64, generator=generator)
+        assert_close(layer(data), reference(data))
+        self._train(layer, generator)
+        assert_close(layer.Covbias, eye)
+        assert "mean_norm_only=True" in repr(layer)
+
+    def test_whitening_centres_on_identity(self, generator):
+        layer = batchnorm.BatchNormSPDMean(4, mean_norm_only=True)
+        data = random_SPD(4, 16, cond=10, dtype=torch.float64, generator=generator)
+        out = layer(data)
+        assert_close(
+            affine_invariant_mean(out), torch.eye(4, dtype=torch.float64), atol=1e-8, rtol=0
+        )
+
+    @pytest.mark.parametrize("mode", ["static", "dynamic"])
+    def test_gbwbn_bias_fixed_metric_learned(self, mode, generator):
+        eye = torch.eye(4, dtype=torch.float64)
+        layer = _gbwbn(
+            mean_norm_only=True, parametrization_mode=mode, n_steps_ref_update=1
+        )
+        names = dict(layer.named_parameters())
+        assert not any("bw_G" in name for name in names)
+        assert "parametrizations.bw_M.original" in names
+        assert "bw_G" in layer.state_dict()
+        assert layer.is_dynamic == (mode == "dynamic")
+        assert list(layer.bw_parametrizations) == ["bw_M"]
+        reference = _gbwbn(parametrization_mode=mode)
+        data = random_SPD(4, 8, cond=10, dtype=torch.float64, generator=generator)
+        assert_close(layer(data), reference(data))
+        self._train(layer, generator)
+        assert_close(layer.bw_G, eye)
+        assert not torch.allclose(layer.bw_M, eye)
+
+    @pytest.mark.parametrize("bw_theta", [1.0, 0.5])
+    def test_gbwbn_trace_scale_sets_fixed_bias_once(self, bw_theta, generator):
+        from yetanotherspdnet.functions.spd_geometries.bures_wasserstein import (
+            bures_wasserstein_mean,
+        )
+        from yetanotherspdnet.functions.spd_linalg import powm_SPD
+
+        layer = _gbwbn(
+            mean_norm_only=True, bw_theta=bw_theta, bw_init_metric="trace_scale"
+        )
+        data = 100.0 * random_SPD(4, 8, cond=100, dtype=torch.float64, generator=generator)
+        layer(data)
+        c = torch.trace(bures_wasserstein_mean(powm_SPD(data, bw_theta)[0])) / 4
+        G = c ** (1 / bw_theta) * torch.eye(4, dtype=torch.float64)
+        assert_close(layer.bw_G, G)
+        self._train(layer, generator)
+        assert_close(layer.bw_G, G)
+        reloaded = _gbwbn(
+            mean_norm_only=True, bw_theta=bw_theta, bw_init_metric="trace_scale"
+        )
+        reloaded.load_state_dict(layer.state_dict())
+        assert_close(reloaded.bw_G, G)

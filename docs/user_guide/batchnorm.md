@@ -256,6 +256,14 @@ with the paper's formulas, not with the reference code.
 : Step of the running statistics on the geodesic (0.01 by default). Larger
   values (0.1) follow a drifting distribution faster but are noisier.
 
+`mean_norm_only`
+: `True` fixes the SPD mean bias instead of learning it: the batch is only
+  centred on its mean. `Covbias` (or, for GBWBN, $G$) becomes a buffer equal
+  to $I$; with `bw_init_metric="trace_scale"`, GBWBN sets
+  $G = c^{1/\theta} I$ ($\hat G = I$) on the first training batch and keeps it.
+  The scalar bias $s$ and the GBWBN metric $M$ are still learned. Default
+  `False`.
+
 `norm_strategy`, `minibatch_mode`, `minibatch_momentum`, `minibatch_maxstep`
 : `"classical"` normalizes each batch with its own mean. `"minibatch"`
   normalizes with a smoothed mean
