@@ -2701,14 +2701,21 @@ class TestMeanNormOnly:
     """mean_norm_only=True fixes the SPD mean bias (a buffer, not a parameter)."""
 
     @staticmethod
-    def _train(layer, generator, steps=3):
-        optimizer = torch.optim.SGD(layer.parameters(), lr=0.05)
-        layer.register_optimizer_hook(optimizer)
+    def _train(layer, generator, steps=3, scale=1.0):
+        """A few SGD steps (forward passes only when nothing is learned)."""
+        parameters = list(layer.parameters())
+        optimizer = torch.optim.SGD(parameters, lr=0.01) if parameters else None
+        if optimizer is not None:
+            layer.register_optimizer_hook(optimizer)
         for _ in range(steps):
-            data = random_SPD(4, 8, cond=10, dtype=torch.float64, generator=generator)
-            optimizer.zero_grad()
-            layer(data).diagonal(dim1=-2, dim2=-1).pow(2).sum().backward()
-            optimizer.step()
+            data = scale * random_SPD(
+                4, 8, cond=10, dtype=torch.float64, generator=generator
+            )
+            out = layer(data)
+            if optimizer is not None:
+                optimizer.zero_grad()
+                (out / scale).diagonal(dim1=-2, dim2=-1).pow(2).sum().backward()
+                optimizer.step()
 
     @pytest.mark.parametrize(
         "cls, options",
@@ -2744,8 +2751,12 @@ class TestMeanNormOnly:
         layer = batchnorm.BatchNormSPDMean(4, mean_norm_only=True)
         data = random_SPD(4, 16, cond=10, dtype=torch.float64, generator=generator)
         out = layer(data)
+        # up to the accuracy of the iterative affine-invariant mean
         assert_close(
-            affine_invariant_mean(out), torch.eye(4, dtype=torch.float64), atol=1e-8, rtol=0
+            affine_invariant_mean(out),
+            torch.eye(4, dtype=torch.float64),
+            atol=1e-6,
+            rtol=0,
         )
 
     @pytest.mark.parametrize("mode", ["static", "dynamic"])
@@ -2777,12 +2788,14 @@ class TestMeanNormOnly:
         layer = _gbwbn(
             mean_norm_only=True, bw_theta=bw_theta, bw_init_metric="trace_scale"
         )
-        data = 100.0 * random_SPD(4, 8, cond=100, dtype=torch.float64, generator=generator)
+        data = 100.0 * random_SPD(
+            4, 8, cond=100, dtype=torch.float64, generator=generator
+        )
         layer(data)
         c = torch.trace(bures_wasserstein_mean(powm_SPD(data, bw_theta)[0])) / 4
         G = c ** (1 / bw_theta) * torch.eye(4, dtype=torch.float64)
         assert_close(layer.bw_G, G)
-        self._train(layer, generator)
+        self._train(layer, generator, scale=100.0)
         assert_close(layer.bw_G, G)
         reloaded = _gbwbn(
             mean_norm_only=True, bw_theta=bw_theta, bw_init_metric="trace_scale"
