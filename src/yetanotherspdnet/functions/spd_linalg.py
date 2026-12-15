@@ -615,7 +615,17 @@ def sym_coordinates_to_matrix(
 
 
 class SymMatrixToCoordinates(Function):
-    """Euclidean orthonormal coordinates of a batch of symmetric matrices."""
+    r"""
+    Euclidean orthonormal coordinates of a batch of symmetric matrices.
+
+    .. math::
+
+        \varphi(S)_{ii} = S_{ii}, \qquad \varphi(S)_{ij} = \sqrt{2}\, S_{ij}
+        \quad (i > j),
+
+    ordered as :func:`vech_batch`. Version of :func:`sym_matrix_to_coordinates`
+    with a manual backward.
+    """
 
     @staticmethod
     def forward(ctx, data: torch.Tensor) -> torch.Tensor:
