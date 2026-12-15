@@ -238,9 +238,9 @@ class TestVech:
     @pytest.mark.parametrize("n_matrices, n_features", [(1, 100), (50, 100)])
     def test_backward(self, n_matrices, n_features, device, dtype, generator):
         """
-        Test backward of VechBatch Function class
-        Can't rely on automatic differentiation here because it's not working
-        due to the fact that we drop values in forward but still need gradient with respect to these
+        Test backward of VechBatch Function class: symmetric gradient, equal to the
+        symmetrized gradient of autograd through vech_batch (which only fills the
+        lower triangle)
         """
         # random batch of symmetric matrices
         X = spd_linalg.symmetrize(
@@ -266,9 +266,10 @@ class TestVech:
         )
         # backward
         X_Vech.backward(grad_X_Vech)
-        # we expect vech_batch(X.grad) == grad_X_Vech
-        expected_grad = spd_linalg.vech_batch(X.grad)
-        assert_close(expected_grad, grad_X_Vech)
+        X_auto = X.clone().detach().requires_grad_(True)
+        spd_linalg.vech_batch(X_auto).backward(grad_X_Vech)
+        assert is_symmetric(X.grad)
+        assert_close(X.grad, spd_linalg.symmetrize(X_auto.grad))
 
 
 # ----------------------------------------------------------

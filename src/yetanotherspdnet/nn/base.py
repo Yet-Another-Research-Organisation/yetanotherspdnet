@@ -16,8 +16,8 @@ from ..functions.spd_linalg import (
     EighReLu,
     EighReLuBias,
     LogmSPD,
+    SymMatrixToCoordinates,
     VecBatch,
-    VechBatch,
     congruence_rectangular,
     eigh_context,
     eigh_relu,
@@ -584,22 +584,32 @@ class Vech(nn.Module):
     Half vectorization of symmetric matrices: ``(..., n, n) -> (..., n (n + 1) / 2)``.
 
     Keeps only the lower-triangular part (diagonal included), which carries all
-    the information of a symmetric matrix.
+    the information of a symmetric matrix, with the off-diagonal coefficients
+    scaled by :math:`\sqrt{2}`:
+
+    .. math::
+
+        \varphi(S)_{ii} = S_{ii}, \qquad \varphi(S)_{ij} = \sqrt{2}\, S_{ij}
+        \quad (i > j),
+
+    so that :math:`\langle \varphi(A), \varphi(B) \rangle = \operatorname{tr}(A B)`.
+    These are the orthonormal coordinates of
+    :class:`~yetanotherspdnet.functions.spd_linalg.SymMatrixToCoordinates`
+    (inverse:
+    :func:`~yetanotherspdnet.functions.spd_linalg.sym_coordinates_to_matrix`).
     """
 
     def __init__(self) -> None:
         """
         Vech operator of a batch of matrices according to the last two dimensions.
 
-        WARNING : no automatic differentiation available here because it fails
+        The gradient is always computed with the analytical formula.
         """
         super().__init__()
 
     def forward(self, data: torch.Tensor) -> torch.Tensor:
         """
         Forward pass of the Vech layer.
-
-        WARNING : no automatic differentiation available here because it fails
 
         Parameters
         ----------
@@ -609,6 +619,6 @@ class Vech(nn.Module):
         Returns
         -------
         data_vech: torch.Tensor of shape (..., n_features*(n_features+1)//2)
-            Batch of vech matrices
+            Batch of half vectorized matrices, off-diagonal scaled by sqrt(2)
         """
-        return VechBatch.apply(data)
+        return SymMatrixToCoordinates.apply(data)

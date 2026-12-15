@@ -54,8 +54,10 @@ learned $b$ and clamps them to $[\epsilon, 1/\epsilon]$.
 logarithm is a diffeomorphism from $\mathcal{S}^{++}_n$ onto the vector space
 $\mathrm{Sym}_n$, where a Euclidean classifier makes sense (it is the chart of
 the log-Euclidean geometry, {ref}`[Arsigny et al. 2007] <ref-arsigny2007>`).
-`Vec` flattens all $n^2$ entries; `Vech` keeps the upper triangle,
-$n(n+1)/2$ entries, which carry all the information of a symmetric matrix.
+`Vec` flattens all $n^2$ entries; `Vech` keeps the lower triangle,
+$n(n+1)/2$ entries, which carry all the information of a symmetric matrix, and
+multiplies the off-diagonal ones by $\sqrt 2$. Both preserve the inner product,
+$\langle \varphi(A), \varphi(B) \rangle = \operatorname{tr}(AB)$.
 
 ### From samples to SPD matrices
 

@@ -75,6 +75,44 @@ class TestSymCoordinates:
         )
         data = random_symmetric((2,), 3, device, dtype, generator).requires_grad_(True)
         assert torch.autograd.gradcheck(spd_linalg.sym_matrix_to_coordinates, (data,))
+        assert torch.autograd.gradcheck(
+            lambda x: spd_linalg.SymMatrixToCoordinates.apply(spd_linalg.symmetrize(x)),
+            (data,),
+        )
+
+    @pytest.mark.parametrize("shape", [(), (5,), (4, 3)])
+    @pytest.mark.parametrize("n_features", [1, 2, 7])
+    def test_manual_matches_autograd(
+        self, shape, n_features, device, dtype, generator, capsys
+    ):
+        """
+        Same output and gradient, g_ij / sqrt(2) at (i, j) and (j, i)
+        """
+        data = random_symmetric(shape, n_features, device, dtype, generator)
+        data_manual = data.clone().requires_grad_(True)
+        data_auto = data.clone().requires_grad_(True)
+        manual = spd_linalg.SymMatrixToCoordinates.apply(data_manual)
+        auto = spd_linalg.sym_matrix_to_coordinates(data_auto)
+        assert_close(manual, auto)
+        grad = torch.randn(auto.shape, device=device, dtype=dtype, generator=generator)
+        manual.backward(grad)
+        auto.backward(grad)
+        assert_close(data_manual.grad, data_auto.grad)
+        assert_close(data_manual.grad, data_manual.grad.mT)
+        assert capsys.readouterr().out == ""
+
+    def test_float32_matches_float64(self, device, dtype, generator):
+        data = random_symmetric((5,), 7, device, torch.float32, generator)
+        grad = torch.randn(5, 28, device=device, generator=generator)
+        results = []
+        for precision in (torch.float32, dtype):
+            x = data.detach().to(precision).requires_grad_(True)
+            output = spd_linalg.SymMatrixToCoordinates.apply(x)
+            output.backward(grad.to(precision))
+            assert output.dtype == x.grad.dtype == precision
+            results.append((output.detach().double(), x.grad.double()))
+        for value32, value64 in zip(*results, strict=True):
+            assert_close(value32, value64, rtol=1e-6, atol=1e-6)
 
 
 class TestAffineInvariantCoordinates:

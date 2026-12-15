@@ -242,7 +242,11 @@ class VechBatch(Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
         """
-        Backward pass of the vectorization of a batch of matrices.
+        Backward pass of the half vectorization of a batch of symmetric matrices.
+
+        The gradient is symmetric: an off-diagonal coefficient g_ij is split in two
+        halves, g_ij / 2 at (i, j) and at (j, i), so that <vech(S), g> = <S, grad_input>
+        for every symmetric S.
 
         Parameters
         ----------
@@ -257,7 +261,11 @@ class VechBatch(Function):
         grad_input : torch.Tensor of shape (..., n_features, n_features)
             Gradient of the loss with respect to the input batch of symmetric matrices
         """
-        return unvech_batch(grad_output, ctx.n_features)
+        # vech = coordinates / scale, whose adjoint is sym_coordinates_to_matrix(g / scale)
+        scale = _coordinates_scale(
+            ctx.n_features, grad_output.device, grad_output.dtype
+        )
+        return sym_coordinates_to_matrix(grad_output / scale, ctx.n_features)
 
 
 # -----------------------------------------
@@ -604,6 +612,64 @@ def sym_coordinates_to_matrix(
     data[..., indices[0], indices[1]] = values
     data[..., indices[1], indices[0]] = values
     return data
+
+
+class SymMatrixToCoordinates(Function):
+    r"""
+    Euclidean orthonormal coordinates of a batch of symmetric matrices.
+
+    .. math::
+
+        \varphi(S)_{ii} = S_{ii}, \qquad \varphi(S)_{ij} = \sqrt{2}\, S_{ij}
+        \quad (i > j),
+
+    ordered as :func:`vech_batch`. Version of :func:`sym_matrix_to_coordinates`
+    with a manual backward.
+    """
+
+    @staticmethod
+    def forward(ctx, data: torch.Tensor) -> torch.Tensor:
+        """
+        Forward pass of the orthonormal coordinates of a batch of symmetric matrices.
+
+        Parameters
+        ----------
+        ctx : torch.autograd.function._ContextMethodMixin
+            Context object to retrieve tensors saved during the forward pass
+
+        data : torch.Tensor of shape (..., n_features, n_features)
+            Batch of symmetric matrices
+
+        Returns
+        -------
+        data_coordinates : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+            Euclidean orthonormal coordinates of data
+        """
+        ctx.n_features = data.shape[-1]
+        return sym_matrix_to_coordinates(data)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
+        """
+        Backward pass of the orthonormal coordinates of a batch of symmetric matrices.
+
+        The map is an isometry, so its adjoint is its inverse: g_ii on the diagonal
+        and g_ij / sqrt(2) at (i, j) and (j, i).
+
+        Parameters
+        ----------
+        ctx : torch.autograd.function._ContextMethodMixin
+            Context object to retrieve tensors saved during the forward pass
+
+        grad_output : torch.Tensor of shape (..., n_features*(n_features+1)//2)
+            Gradient of the loss with respect to the coordinates
+
+        Returns
+        -------
+        grad_input : torch.Tensor of shape (..., n_features, n_features)
+            Gradient of the loss with respect to the input batch of symmetric matrices
+        """
+        return sym_coordinates_to_matrix(grad_output, ctx.n_features)
 
 
 # -------------------------
