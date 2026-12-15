@@ -27,7 +27,7 @@ from yetanotherspdnet.model import (
     RResNet,
     SPDnet,
 )
-from yetanotherspdnet.nn.base import BiMap
+from yetanotherspdnet.nn.base import BiMap, LogEig, Vec, Vech
 from yetanotherspdnet.nn.batchnorm import BatchNormSPDMeanScalarVariance
 from yetanotherspdnet.nn.rresnet_layers import SpectralVectorField
 from yetanotherspdnet.random.spd import random_SPD
@@ -678,3 +678,80 @@ def test_gbwbn_float32_bias_step_runs_in_float64(monkeypatch, bw_theta):
     assert layer(X).dtype == torch.float32
     # float64 tensors, and no projection of the bias exponential (paper formula)
     assert calls == [(torch.float64, torch.float64, ())]
+
+
+# ---------------------------------------------------------------------------
+# VechBatch doubled the off-diagonal gradient, and Vech was not an isometry
+# ---------------------------------------------------------------------------
+def _symmetric(*shape, generator):
+    return spd_linalg.symmetrize(torch.randn(*shape, dtype=DTYPE, generator=generator))
+
+
+VECH = {"function": spd_linalg.VechBatch.apply, "layer": Vech()}
+
+
+@pytest.mark.parametrize("shape", [(), (4,), (3, 2)])
+@pytest.mark.parametrize("name", list(VECH))
+def test_vech_backward_is_the_adjoint(name, shape, generator):
+    """<J dX, g> = <dX, J^T g> for symmetric dX, with a symmetric J^T g."""
+    vech = VECH[name]
+    X = _symmetric(*shape, 5, 5, generator=generator).requires_grad_(True)
+    dX = _symmetric(*shape, 5, 5, generator=generator)
+    g = torch.randn(*shape, 15, dtype=DTYPE, generator=generator)
+    (grad,) = torch.autograd.grad(vech(X), X, g)
+    assert_close(grad, grad.mT)
+    # the map is linear: J dX = vech(dX)
+    assert_close((vech(dX) * g).sum(), (dX * grad).sum())
+
+
+@pytest.mark.parametrize("name", list(VECH))
+def test_vech_gradcheck(name, generator):
+    A = torch.randn(2, 4, 4, dtype=DTYPE, generator=generator, requires_grad=True)
+    assert gradcheck(lambda x: VECH[name](spd_linalg.symmetrize(x)), (A,))
+
+
+def test_vech_layer_is_an_isometry(generator):
+    """<phi(A), phi(B)> = tr(AB), and sym_coordinates_to_matrix inverts phi."""
+    A = _symmetric(3, 2, 5, 5, generator=generator)
+    B = _symmetric(3, 2, 5, 5, generator=generator)
+    assert_close((Vech()(A) * Vech()(B)).sum(-1), (A @ B).diagonal(0, -2, -1).sum(-1))
+    assert_close(spd_linalg.sym_coordinates_to_matrix(Vech()(A), 5), A)
+
+
+def test_vech_trains_as_vec(generator):
+    """
+    BiMap -> LogEig -> Vech -> Linear and its Vec twin, started at the same
+    function, follow the same SGD trajectory.
+    """
+    n_in, n_out, n_classes = 6, 4, 3
+    bimaps, linears, models, optimizers = [], [], [], []
+    for vec, width in ((Vec(), n_out**2), (Vech(), n_out * (n_out + 1) // 2)):
+        bimaps.append(BiMap(n_in, n_out, parametrized=False, dtype=DTYPE))
+        linears.append(torch.nn.Linear(width, n_classes, dtype=DTYPE))
+        models.append(torch.nn.Sequential(bimaps[-1], LogEig(), vec, linears[-1]))
+        optimizers.append(
+            torch.optim.SGD(models[-1].parameters(), lr=0.05, momentum=0.9)
+        )
+    with torch.no_grad():
+        bimaps[0].weight.copy_(
+            random_stiefel(n_in, n_out, 1, dtype=DTYPE, generator=generator)
+        )
+        linears[0].weight.normal_(generator=generator)
+        bimaps[1].weight.copy_(bimaps[0].weight)
+        linears[1].bias.copy_(linears[0].bias)
+        # same linear form: each row, as a matrix, in the coordinates of its
+        # symmetric part; off-diagonal divided by the scale Vech applies
+        W = spd_linalg.symmetrize(linears[0].weight.reshape(-1, n_out, n_out))
+        i, j = torch.tril_indices(n_out, n_out)
+        scale = Vech()(torch.ones(n_out, n_out, dtype=DTYPE))
+        linears[1].weight.copy_(W[:, i, j] * torch.where(i == j, 1.0, 2.0) / scale)
+    for step in range(6):
+        X = random_SPD(n_in, 8, cond=10, dtype=DTYPE, generator=generator)
+        y = torch.randint(0, n_classes, (8,), generator=generator)
+        outputs = [model(X) for model in models]
+        assert_close(outputs[1], outputs[0], msg=lambda m, s=step: f"step {s}: {m}")
+        for output, optimizer in zip(outputs, optimizers, strict=True):
+            optimizer.zero_grad()
+            torch.nn.functional.cross_entropy(output, y).backward()
+            optimizer.step()
+    assert_close(bimaps[1].weight, bimaps[0].weight)
