@@ -1690,7 +1690,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             elif self.tensor_full_mode == "adaptive_running":
                 self.var_fun = SampleCovariance.apply
                 self.get_norm_var = self.get_norm_var_adaptive_running
-                if self.tensor_shrinkage > 0 and self.mean_type == "geometric_arithmetic_harmonic":
+                if (
+                    self.tensor_shrinkage > 0
+                    and self.mean_type == "geometric_arithmetic_harmonic"
+                ):
                     # (C, v) of the batch: v is not the trace of C
                     self.var_fun = self._covariance_and_shrink_variance
             elif self.tensor_full_mode == "sqrt":
@@ -1776,14 +1779,18 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         "geometric_arithmetic_harmonic" the one of tensor_scalar_mode="dim"
         """
         if self.mean_type == "geometric_arithmetic_harmonic":
-            return _skl_scalar_variance(data_fisher_vec, self.n_features, float(self.dim))
+            return _skl_scalar_variance(
+                data_fisher_vec, self.n_features, float(self.dim)
+            )
         return SampleVariance.apply(data_fisher_vec).sum()
 
     def _covariance_and_shrink_variance(
         self, data_fisher_vec: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """(C, v) of a batch, when v is not the trace of C, see _shrink_variance"""
-        return SampleCovariance.apply(data_fisher_vec), self._shrink_variance(data_fisher_vec)
+        return SampleCovariance.apply(data_fisher_vec), self._shrink_variance(
+            data_fisher_vec
+        )
 
     def get_norm_var_identity(
         self, CovTensor_batch: torch.Tensor, mean: torch.Tensor
@@ -1855,7 +1862,9 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             return P, M
         weight = self.tensor_adaptive_momentum  # the same mixture as M
         variance_batch = self._shrink_variance(data_fisher_vec)
-        self._shrink_variance_batch = variance_batch.detach()  # for the running update, computed once
+        self._shrink_variance_batch = (
+            variance_batch.detach()
+        )  # for the running update, computed once
         variance = (1 - weight) * self.running_shrinkVar + weight * variance_batch
         return P, M, variance
 
@@ -2106,10 +2115,14 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             C_batch = parameters_batch[1]
             if isinstance(C_batch, tuple):  # (C, v), see _shrink_variance
                 C_batch, v_batch = C_batch
-                self.running_shrinkVar = (1 - step) * self.running_shrinkVar + step * v_batch
+                self.running_shrinkVar = (
+                    1 - step
+                ) * self.running_shrinkVar + step * v_batch
             self.running_covTensor = (1 - step) * self.transport_tensor_fun(
                 self.running_covTensor, self.running_mean, new_running_mean
-            ) + step * self.transport_tensor_fun(C_batch, parameters[0], new_running_mean)
+            ) + step * self.transport_tensor_fun(
+                C_batch, parameters[0], new_running_mean
+            )
         self.running_mean = new_running_mean
 
     def _get_running_parameters(

@@ -23,7 +23,12 @@ def random_spd(n_samples, seed):
 
 def make_layer(mean_type=AI, **options):
     return BatchNormSPDMeanMultivariateVariance(
-        N, mean_type, momentum=0.2, norm_and_bias_mode="parallel_transport", dtype=torch.float64, **options
+        N,
+        mean_type,
+        momentum=0.2,
+        norm_and_bias_mode="parallel_transport",
+        dtype=torch.float64,
+        **options,
     )
 
 
