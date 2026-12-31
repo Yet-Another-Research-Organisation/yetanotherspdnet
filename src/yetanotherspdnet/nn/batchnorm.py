@@ -1515,8 +1515,13 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             Full format only, except "sqrt": weight theta of the scalar normalization. The normalization
             matrix C^(-1/2) of the covariance tensor C becomes (1 - theta) * C^(-1/2) + theta * (tr(C) / dim)^(-1/2) * I,
             from the whitening (theta = 0) to the scalar normalization (theta = 1, without eigenvalue decomposition).
-            "sqrt" has no shrinkage: its whitening matrix is Q C^(-1/2), with an orthogonal Q that drifts during
-            training, and Q cannot be removed without eigenvalue decomposition.
+            For the mean "geometric_arithmetic_harmonic", tr(C) is replaced by the scalar variance v of
+            tensor_scalar_mode="dim" (dispersion dim after the normalization, the scale of the whitening), with
+            the same memory as C: theta = 1 is tensor_format="scalar" with tensor_scalar_mode="dim".
+            "sqrt", only with tensor_realign_every: (1 - theta) * Q C^(-1/2) + theta * (tr(C) / dim)^(-1/2) * I, with
+            the orthogonal Q of the whitening matrix, which is I after each realignment and drifts in between: the
+            same normalization at the realignments, close to it in between. tr(C) (or v) is a running scalar
+            variance, without eigenvalue decomposition.
             Default is 0.0
 
         tensor_bias_format : str, optional
@@ -1606,9 +1611,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         ), "expected tensor_adaptive_momentum in (0, 1], and < 1 in sqrt mode"
         self.tensor_adaptive_momentum = tensor_adaptive_momentum
         assert tensor_shrinkage == 0.0 or (
-            tensor_format == "full" and not self.is_sqrt
+            tensor_format == "full"
+            and (not self.is_sqrt or tensor_realign_every is not None)
         ), (
-            "tensor_shrinkage is only available with tensor_format='full', except in sqrt mode"
+            "tensor_shrinkage is only available with tensor_format='full', with tensor_realign_every in sqrt mode"
         )
         assert 0 <= tensor_shrinkage <= 1, "tensor_shrinkage must be in [0, 1]"
         self.tensor_shrinkage = tensor_shrinkage
@@ -1684,6 +1690,12 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             elif self.tensor_full_mode == "adaptive_running":
                 self.var_fun = SampleCovariance.apply
                 self.get_norm_var = self.get_norm_var_adaptive_running
+                if (
+                    self.tensor_shrinkage > 0
+                    and self.mean_type == "geometric_arithmetic_harmonic"
+                ):
+                    # (C, v) of the batch: v is not the trace of C
+                    self.var_fun = self._covariance_and_shrink_variance
             elif self.tensor_full_mode == "sqrt":
                 # the update needs the Fisher vectors, not their covariance
                 self.var_fun = _identity
@@ -1699,6 +1711,14 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
                     torch.eye(self.n_features, dtype=self.dtype, device=self.device),
                 )
             # set running tensor
+            if self.tensor_shrinkage > 0 and (
+                self.is_sqrt or self.mean_type == "geometric_arithmetic_harmonic"
+            ):
+                # scalar variance of the scalar part of the normalization, see _shrink_variance
+                self.register_buffer(
+                    "running_shrinkVar",
+                    torch.tensor(float(self.dim), dtype=self.dtype, device=self.device),
+                )
             if not self.is_sqrt:
                 self.register_buffer(
                     "running_covTensor",
@@ -1734,6 +1754,8 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.running_covTensor = m0 * self.dim
         else:
             self.running_covTensor = m0 * eye
+        if hasattr(self, "running_shrinkVar"):
+            self.running_shrinkVar = self._shrink_variance(data_fisher_vec).detach()
         if hasattr(self, "CovTensor_adaptive"):
             self.CovTensor_adaptive = m0 * eye
             self.previous_mean = mean.clone()
@@ -1750,6 +1772,25 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             target = 1.0 if self.tensor_scalar_mode == "unit" else float(self.dim)
             return _skl_scalar_variance(data_fisher_vec, self.n_features, target)
         return SampleVariance.apply(data_fisher_vec).sum()
+
+    def _shrink_variance(self, data_fisher_vec: torch.Tensor) -> torch.Tensor:
+        """
+        Scalar variance of the scalar part of tensor_shrinkage: the trace of the covariance, or for the mean
+        "geometric_arithmetic_harmonic" the one of tensor_scalar_mode="dim"
+        """
+        if self.mean_type == "geometric_arithmetic_harmonic":
+            return _skl_scalar_variance(
+                data_fisher_vec, self.n_features, float(self.dim)
+            )
+        return SampleVariance.apply(data_fisher_vec).sum()
+
+    def _covariance_and_shrink_variance(
+        self, data_fisher_vec: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(C, v) of a batch, when v is not the trace of C, see _shrink_variance"""
+        return SampleCovariance.apply(data_fisher_vec), self._shrink_variance(
+            data_fisher_vec
+        )
 
     def get_norm_var_identity(
         self, CovTensor_batch: torch.Tensor, mean: torch.Tensor
@@ -1780,11 +1821,16 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
     ) -> torch.Tensor:
         """
         Auxiliary function for computing adaptive covariance tensor of Fisher vectors,
-        with the running covariance tensor as memory
+        with the running covariance tensor as memory ((C, v) with running_shrinkVar)
         """
-        return (1 - self.tensor_adaptive_momentum) * self.transport_tensor_fun(
+        weight = self.tensor_adaptive_momentum
+        if isinstance(CovTensor_batch, tuple):
+            C_batch, v_batch = CovTensor_batch
+            C = self.get_norm_var_adaptive_running(C_batch, mean)
+            return C, (1 - weight) * self.running_shrinkVar + weight * v_batch
+        return (1 - weight) * self.transport_tensor_fun(
             self.running_covTensor, self.running_mean, mean
-        ) + self.tensor_adaptive_momentum * CovTensor_batch
+        ) + weight * CovTensor_batch
 
     def _transport_rotation(
         self, reference_point: torch.Tensor, new_point: torch.Tensor
@@ -1812,7 +1858,15 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         M = _rank_k_whitening_update(
             self.running_whiteTensor, data_fisher_vec_ref, self.tensor_adaptive_momentum
         )
-        return P, M
+        if not hasattr(self, "running_shrinkVar"):
+            return P, M
+        weight = self.tensor_adaptive_momentum  # the same mixture as M
+        variance_batch = self._shrink_variance(data_fisher_vec)
+        self._shrink_variance_batch = (
+            variance_batch.detach()
+        )  # for the running update, computed once
+        variance = (1 - weight) * self.running_shrinkVar + weight * variance_batch
+        return P, M, variance
 
     def _init_bias_parameters(self) -> None:
         """
@@ -1896,9 +1950,13 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
         """
         Normalize Fisher vectors with full tensor
         """
+        if isinstance(CovTensor, tuple):  # (C, v), see _shrink_variance
+            CovTensor, variance = CovTensor
+        elif self.tensor_shrinkage > 0.0:
+            variance = torch.trace(CovTensor)
         if self.tensor_shrinkage == 0.0:
             return data @ InvSqrtmSPD.apply(CovTensor).T
-        data_scalar = data / torch.sqrt(torch.trace(CovTensor) / self.dim)
+        data_scalar = data / torch.sqrt(variance / self.dim)
         if self.tensor_shrinkage == 1.0:
             return data_scalar
         return (1 - self.tensor_shrinkage) * data @ InvSqrtmSPD.apply(
@@ -1912,11 +1970,16 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
     ) -> torch.Tensor:
         """
         Normalize Fisher vectors with the whitening matrix T_P M T_P^T, with WhiteTensor = (P, M)
-        and T_P the action vech(Z) -> vech(P Z P^T) of the orthogonal matrix P
+        and T_P the action vech(Z) -> vech(P Z P^T) of the orthogonal matrix P. WhiteTensor = (P, M, v):
+        mixed with the scalar normalization, see tensor_shrinkage (T_P commutes with the identity)
         """
-        P, M = WhiteTensor
+        P, M, *variance = WhiteTensor
         data_ref = sym_kron_coordinates_action(data, P.T)
-        return sym_kron_coordinates_action(data_ref @ M.T, P)
+        white = sym_kron_coordinates_action(data_ref @ M.T, P)
+        if not variance:
+            return white
+        theta = self.tensor_shrinkage
+        return (1 - theta) * white + theta * data / torch.sqrt(variance[0] / self.dim)
 
     def _tensor_bias_diagonal(
         self, data: torch.Tensor, Tensorbias: torch.Tensor
@@ -2029,6 +2092,10 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             self.running_whiteTensor = _rank_k_whitening_update(
                 self.running_whiteTensor, data_fisher_vec_ref, step
             )
+            if hasattr(self, "running_shrinkVar"):
+                self.running_shrinkVar = (1 - step) * self.running_shrinkVar + step * (
+                    self._shrink_variance_batch
+                )
             R = self._transport_rotation(parameters[0], new_running_mean) @ P
             # orthogonal polar factor, against the accumulation of rounding errors
             U, _, Vh = torch.linalg.svd(R)
@@ -2045,10 +2112,16 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
                     eigvecs * torch.sqrt(eigvals.clamp(min=0))
                 ) @ eigvecs.T
         else:
+            C_batch = parameters_batch[1]
+            if isinstance(C_batch, tuple):  # (C, v), see _shrink_variance
+                C_batch, v_batch = C_batch
+                self.running_shrinkVar = (
+                    1 - step
+                ) * self.running_shrinkVar + step * v_batch
             self.running_covTensor = (1 - step) * self.transport_tensor_fun(
                 self.running_covTensor, self.running_mean, new_running_mean
             ) + step * self.transport_tensor_fun(
-                parameters_batch[1], parameters[0], new_running_mean
+                C_batch, parameters[0], new_running_mean
             )
         self.running_mean = new_running_mean
 
@@ -2064,6 +2137,12 @@ class BatchNormSPDMeanMultivariateVariance(BatchNormSPDBase):
             if self.is_sqrt
             else self.running_covTensor
         )
+        if hasattr(self, "running_shrinkVar"):
+            running_covTensor = (
+                (*running_covTensor, self.running_shrinkVar)
+                if self.is_sqrt
+                else (running_covTensor, self.running_shrinkVar)
+            )
         # compute Fisher vectors
         data_fisher_vec = self.fisher_vec_fun(data, running_mean)
         return (running_mean, running_covTensor), data_fisher_vec
